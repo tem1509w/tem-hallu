@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
 import shutil
 import sys
@@ -30,10 +31,17 @@ def log_dependency_warnings(config: Config) -> None:
             config.ffmpeg_path,
         )
     if shutil.which(config.ytdlp_path) is None:
-        logger.warning(
-            "Không tìm thấy yt-dlp tại '%s'. Cài bằng: pip install -U yt-dlp",
-            config.ytdlp_path,
-        )
+        if importlib.util.find_spec("yt_dlp") is not None:
+            logger.info(
+                "Không tìm thấy executable '%s'; resolver sẽ dùng `python -m yt_dlp`.",
+                config.ytdlp_path,
+            )
+        else:
+            logger.warning(
+                "Không tìm thấy yt-dlp tại '%s' và module yt_dlp chưa cài. "
+                "Cài package hoặc đặt YTDLP_PATH.",
+                config.ytdlp_path,
+            )
     if not config.lastfm_can_scrobble:
         logger.warning(
             "Last.fm scrobbling chưa bật. Điền đủ LASTFM_API_KEY, "

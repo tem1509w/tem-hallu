@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import ipaddress
 import json
 import logging
+import shutil
 import socket
+import sys
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -21,6 +24,7 @@ class MusicResolver:
         self.config = config
         self.spotify = spotify
         self._cookies_warned = False
+        self._ytdlp_module_fallback_logged = False
 
     async def resolve(
         self,
@@ -381,8 +385,21 @@ class MusicResolver:
         return payload
 
     def _base_args(self) -> list[str]:
-        args = [
-            self.config.ytdlp_path,
+        executable = self.config.ytdlp_path
+        if shutil.which(executable) is not None:
+            command = [executable]
+        elif importlib.util.find_spec("yt_dlp") is not None:
+            command = [sys.executable, "-m", "yt_dlp"]
+            if not self._ytdlp_module_fallback_logged:
+                logger.info(
+                    "Không tìm thấy executable '%s'; dùng `python -m yt_dlp`.",
+                    executable,
+                )
+                self._ytdlp_module_fallback_logged = True
+        else:
+            command = [executable]
+
+        args = command + [
             "--ignore-config",
             "--no-warnings",
             "--no-progress",
