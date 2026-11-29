@@ -115,7 +115,7 @@ class MusicResolver:
         requester_name: str,
         playlist: bool,
     ) -> Resolution:
-        if kind != "track" and not playlist:
+        if kind not in {"track", "artist"} and not playlist:
             raise ResolverError(
                 "Đây là link album/playlist Spotify. Hãy dùng /playlist để thêm "
                 "toàn bộ danh sách."

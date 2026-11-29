@@ -194,7 +194,7 @@ class MusicCog(commands.Cog, name="Music"):
         description="Thêm playlist/album từ YouTube, SoundCloud, Spotify...",
     )
     @app_commands.describe(
-        query="Link playlist hoặc album (YouTube, SoundCloud, Bandcamp, Spotify...)"
+        query="Link playlist, album hoặc artist Spotify (YouTube, SoundCloud, Bandcamp...)"
     )
     async def playlist(self, ctx: commands.Context, *, query: str) -> None:
         player, channel = await self._get_voice_player(ctx)

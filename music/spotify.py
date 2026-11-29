@@ -13,11 +13,11 @@ from config import Config
 from .errors import SpotifyError
 
 SPOTIFY_URL_RE = re.compile(
-    r"^https?://open\.spotify\.com/(?:intl-[A-Za-z-]+/)?(track|album|playlist)/([A-Za-z0-9]+)",
+    r"^https?://open\.spotify\.com/(?:intl-[A-Za-z-]+/)?(track|album|playlist|artist)/([A-Za-z0-9]+)",
     re.IGNORECASE,
 )
 SPOTIFY_URI_RE = re.compile(
-    r"^spotify:(track|album|playlist):([A-Za-z0-9]+)$", re.IGNORECASE
+    r"^spotify:(track|album|playlist|artist):([A-Za-z0-9]+)$", re.IGNORECASE
 )
 
 # Trang nhúng công khai: không cần Client ID/Secret. Spotify yêu cầu tài khoản
@@ -217,6 +217,35 @@ class SpotifyClient:
                 title=str(album.get("name") or "Spotify album"),
                 tracks=tracks,
                 truncated=truncated,
+            )
+
+        if kind == "artist":
+            artist = await self._api_get(f"/artists/{spotify_id}")
+            top_tracks = await self._api_get(
+                f"/artists/{spotify_id}/top-tracks",
+                params={"market": "US"},
+            )
+            fallback_image = self._first_image(artist.get("images"))
+            tracks: list[SpotifyTrack] = []
+            raw_tracks = top_tracks.get("tracks")
+            if isinstance(raw_tracks, list):
+                for track_data in raw_tracks:
+                    if not isinstance(track_data, dict):
+                        continue
+                    mapped = self._map_track(track_data, fallback_image)
+                    if mapped is not None:
+                        tracks.append(mapped)
+                    if len(tracks) >= max_tracks:
+                        break
+            if not tracks:
+                raise SpotifyError(
+                    "Không tìm thấy bài hát phổ biến nào của nghệ sĩ Spotify."
+                )
+            return SpotifyCollection(
+                kind=kind,
+                title=str(artist.get("name") or "Spotify artist"),
+                tracks=tracks,
+                truncated=len(tracks) < len(raw_tracks),
             )
 
         playlist = await self._api_get(
