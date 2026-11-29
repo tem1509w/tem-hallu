@@ -5,7 +5,7 @@ Bot nhạc Discord viết bằng Python 3.11+, dùng `discord.py`, `yt-dlp` và 
 ## Tính năng
 
 - **Đa nền tảng**: link YouTube/YouTube Music, SoundCloud, Bandcamp, Vimeo, Twitch, Mixcloud, Audius, link audio trực tiếp và các trang yt-dlp hỗ trợ. Tìm kiếm mặc định trên YouTube.
-- **Spotify**: đọc metadata bài hát/album/playlist qua Spotify Web API rồi ghép sang nguồn phát tương ứng. Spotify không cho bot stream trực tiếp qua API.
+- **Spotify**: đọc metadata bài hát/album/playlist rồi ghép sang nguồn phát tương ứng (Spotify không cho bot stream trực tiếp qua API). Mặc định dùng trang nhúng công khai nên **không cần API key**; nếu có Client ID/Secret thì dùng Web API.
 - **Last.fm scrobbling**: cập nhật now playing, tự scrobble khi nghe đủ ngưỡng, xem playcount của tài khoản và thống kê scrobble của bot.
 - **Player cơ bản**: play, playlist, pause, resume, skip, stop, queue, nowplaying, loop (off/track/queue), shuffle, seek, volume, remove, clear, lịch sử.
 - **24/7**: lưu kênh voice vào SQLite; tự kết nối lại có backoff khi mất kết nối; tự vào lại kênh sau khi restart. Có lệnh bật/tắt và xem trạng thái.
@@ -19,7 +19,7 @@ Bot nhạc Discord viết bằng Python 3.11+, dùng `discord.py`, `yt-dlp` và 
 - `libopus` cho Discord voice
 - Bot token từ Discord Developer Portal
 - Last.fm API account nếu muốn scrobble
-- Spotify Client ID/Secret nếu muốn dùng link Spotify
+- Spotify Client ID/Secret: **không bắt buộc** (mặc định bot đọc trang nhúng công khai)
 
 ### Windows
 
@@ -96,7 +96,7 @@ LOG_LEVEL=INFO
 
 `DEV_GUILD_ID` là ID server test (bật Developer Mode → chuột phải server → Copy Server ID), giúp slash command hiện ngay thay vì chờ tới 1 giờ.
 
-Nếu cần Last.fm/Spotify thì thêm `LASTFM_API_KEY`, `LASTFM_API_SECRET`, `LASTFM_SESSION_KEY`, `LASTFM_USERNAME`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`.
+Nếu cần Last.fm thì thêm `LASTFM_API_KEY`, `LASTFM_API_SECRET`, `LASTFM_SESSION_KEY`, `LASTFM_USERNAME`. Spotify không bắt buộc: mặc định bot đọc trang nhúng công khai; chỉ điền `SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET` khi tài khoản tạo app có Spotify Premium.
 
 ### 3. Gắn volume cho SQLite
 
@@ -224,6 +224,17 @@ Bot scrobble khi:
 
 ## Spotify
 
+**Không cần API key.** Mặc định bot đọc metadata từ trang nhúng công khai
+(`open.spotify.com/embed/...`), nên link Spotify hoạt động ngay sau khi deploy.
+
+Bot hỗ trợ link `open.spotify.com/track|album|playlist/...` và URI `spotify:track:...`.
+Link album/playlist dùng `/playlist`; link track dùng `/play`.
+
+### Tùy chọn: dùng Spotify Web API
+
+Từ 2025 Spotify bắt buộc **chủ app phải có Spotify Premium** cho app ở
+development mode, nên chỉ làm phần này khi bạn có Premium:
+
 1. Tạo app tại <https://developer.spotify.com/dashboard>.
 2. Lấy **Client ID** và **Client Secret** (Client Credentials Flow, không cần redirect URI).
 3. Điền:
@@ -233,9 +244,10 @@ SPOTIFY_CLIENT_ID=...
 SPOTIFY_CLIENT_SECRET=...
 ```
 
-Bot hỗ trợ link `open.spotify.com/track|album|playlist/...` và URI `spotify:track:...`.
+Khi đã có credentials, bot tự dùng Web API thay cho trang nhúng.
 
-> Spotify API không cấp stream audio cho bot. Bot đọc tên bài/nghệ sĩ/thumbnail rồi tìm nguồn phát tương ứng. Vì vậy kết quả ghép có thể sai với bản thu hiếm hoặc nội dung không có trên nguồn phát.
+> Spotify không cấp stream audio cho bot. Bot đọc tên bài/nghệ sĩ/thumbnail rồi tìm nguồn phát tương ứng. Vì vậy kết quả ghép có thể sai với bản thu hiếm hoặc nội dung không có trên nguồn phát.
+> Trang nhúng là API không chính thức; nếu Spotify đổi cấu trúc, bot sẽ báo lỗi đọc metadata.
 
 ## Lệnh
 
@@ -307,7 +319,7 @@ Xem `.env.example`. Các biến quan trọng:
 | `MAX_PLAYLIST_SIZE` | `50` | Số bài tối đa mỗi playlist |
 | `DEV_GUILD_ID` | — | Sync slash nhanh vào 1 server |
 | `LASTFM_*` | — | Scrobble/playcount |
-| `SPOTIFY_*` | — | Metadata Spotify |
+| `SPOTIFY_*` | — | Tùy chọn: Web API (mặc định dùng trang nhúng công khai) |
 
 ## Cấu trúc
 
@@ -331,7 +343,7 @@ scripts/lastfm_auth.py  # tạo session key
 - **Bot join nhưng không có tiếng**: kiểm tra FFmpeg, quyền **Speak**, và `libopus`.
 - **Slash command chưa hiện**: chờ Discord sync, hoặc dùng `DEV_GUILD_ID`, khởi động lại client Discord.
 - **Last.fm không tăng count**: kiểm tra đủ 4 biến Last.fm; scrobble chỉ chạy sau ngưỡng; bài live/dưới 30 giây bị bỏ qua.
-- **Link Spotify bị từ chối**: cần Spotify Client ID/Secret. Link album/playlist dùng `/playlist`, không dùng `/play`.
+- **Không đọc được metadata Spotify**: link có thể riêng tư hoặc đã bị xoá, hoặc Spotify đổi cấu trúc trang nhúng. Link album/playlist dùng `/playlist`, không dùng `/play`.
 - **24/7 không vào lại**: kiểm tra bot còn ở server, kênh voice còn tồn tại, bot có quyền Connect/Speak; xem log reconnect.
 - **Lỗi database**: thư mục chứa `DATABASE_PATH` phải ghi được.
 

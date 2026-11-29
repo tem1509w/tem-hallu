@@ -39,10 +39,11 @@ def log_dependency_warnings(config: Config) -> None:
             "Last.fm scrobbling chưa bật. Điền đủ LASTFM_API_KEY, "
             "LASTFM_API_SECRET, LASTFM_SESSION_KEY, LASTFM_USERNAME."
         )
-    if not config.spotify_configured:
+    if config.spotify_configured:
+        logger.info("Spotify: dùng Web API (đã có CLIENT_ID/SECRET).")
+    else:
         logger.info(
-            "Spotify chưa cấu hình; link Spotify sẽ bị từ chối cho tới khi có "
-            "SPOTIFY_CLIENT_ID/SECRET."
+            "Spotify: dùng chế độ công khai, không cần API key (đọc trang nhúng)."
         )
 
 

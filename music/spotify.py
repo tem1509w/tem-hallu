@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -18,6 +19,37 @@ SPOTIFY_URL_RE = re.compile(
 SPOTIFY_URI_RE = re.compile(
     r"^spotify:(track|album|playlist):([A-Za-z0-9]+)$", re.IGNORECASE
 )
+
+# Trang nhúng công khai: không cần Client ID/Secret. Spotify yêu cầu tài khoản
+# Premium cho app ở development mode, nên đây là đường dự phòng khi chưa có
+# credentials. Dữ liệu nằm trong JSON __NEXT_DATA__ của trang.
+_EMBED_URL = "https://open.spotify.com/embed/{kind}/{spotify_id}"
+_NEXT_DATA_RE = re.compile(
+    r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
+    re.DOTALL,
+)
+_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def _as_text(value: object) -> str | None:
+    if isinstance(value, str):
+        return value.strip() or None
+    return None
+
+
+def _dig(data: object, *keys: str) -> object:
+    current = data
+    for key in keys:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
 
 
 def parse_spotify_url(value: str) -> tuple[str, str] | None:
@@ -163,10 +195,7 @@ class SpotifyClient:
             raise SpotifyError("Link Spotify không hợp lệ.")
         kind, spotify_id = parsed
         if not self.configured:
-            raise SpotifyError(
-                "Link Spotify cần SPOTIFY_CLIENT_ID và SPOTIFY_CLIENT_SECRET "
-                "để đọc metadata. Xem README phần Spotify."
-            )
+            return await self._resolve_public(kind, spotify_id, max_tracks)
 
         if kind == "track":
             data = await self._api_get(f"/tracks/{spotify_id}")
@@ -309,3 +338,180 @@ class SpotifyClient:
             if isinstance(url, str) and url.startswith("https://"):
                 return url
         return None
+
+    # ------------------------------------------------------------------
+    # Chế độ công khai: đọc trang nhúng, không cần SPOTIFY_CLIENT_ID/SECRET
+    # ------------------------------------------------------------------
+
+    async def _fetch_embed(self, kind: str, spotify_id: str) -> dict[str, Any]:
+        session = await self._get_session()
+        url = _EMBED_URL.format(kind=kind, spotify_id=spotify_id)
+        try:
+            async with session.get(
+                url, headers=_BROWSER_HEADERS, allow_redirects=True
+            ) as response:
+                if response.status == 404:
+                    raise SpotifyError(
+                        "Không tìm thấy nội dung Spotify (link sai hoặc đã bị xoá)."
+                    )
+                if response.status >= 400:
+                    raise SpotifyError(
+                        f"Spotify trả về lỗi {response.status}. Thử lại sau."
+                    )
+                html = await response.text()
+        except aiohttp.ClientError as exc:
+            raise SpotifyError(
+                f"Không kết nối được tới Spotify: {exc}"
+            ) from exc
+        except TimeoutError as exc:
+            raise SpotifyError("Spotify phản hồi quá chậm.") from exc
+
+        match = _NEXT_DATA_RE.search(html)
+        if match is None:
+            raise SpotifyError(
+                "Không đọc được metadata Spotify. Link có thể ở chế độ riêng tư "
+                "hoặc Spotify đã đổi cấu trúc trang nhúng."
+            )
+        try:
+            payload = json.loads(match.group(1))
+        except json.JSONDecodeError as exc:
+            raise SpotifyError("Metadata Spotify không hợp lệ.") from exc
+
+        entity = _dig(payload, "props", "pageProps", "state", "data", "entity")
+        if not isinstance(entity, dict):
+            raise SpotifyError("Spotify không trả về dữ liệu cho link này.")
+        return entity
+
+    async def _resolve_public(
+        self, kind: str, spotify_id: str, max_tracks: int
+    ) -> SpotifyCollection:
+        entity = await self._fetch_embed(kind, spotify_id)
+
+        if kind == "track":
+            track = self._map_embed_track(entity)
+            if track is None:
+                raise SpotifyError("Không đọc được thông tin bài hát Spotify.")
+            return SpotifyCollection(kind=kind, title=track.title, tracks=[track])
+
+        cover = self._embed_image(
+            _dig(entity, "coverArt", "sources")
+        ) or self._embed_image(_dig(entity, "visualIdentity", "image"))
+        album_artist = self._embed_artists(entity.get("artists")) or _as_text(
+            entity.get("subtitle")
+        )
+
+        raw_items = entity.get("trackList")
+        if not isinstance(raw_items, list):
+            raise SpotifyError(
+                "Không đọc được danh sách bài của nội dung Spotify này."
+            )
+
+        tracks: list[SpotifyTrack] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("entityType") not in {None, "track"}:
+                continue
+            mapped = self._map_embed_track(item, cover, album_artist)
+            if mapped is not None:
+                tracks.append(mapped)
+            if len(tracks) >= max_tracks:
+                break
+
+        if not tracks:
+            raise SpotifyError("Không tìm thấy bài hát nào trong nội dung Spotify.")
+        title = (
+            _as_text(entity.get("name"))
+            or _as_text(entity.get("title"))
+            or "Spotify"
+        )
+        return SpotifyCollection(
+            kind=kind,
+            title=title,
+            tracks=tracks,
+            truncated=len(tracks) < len(raw_items),
+        )
+
+    def _map_embed_track(
+        self,
+        data: dict[str, Any],
+        fallback_image: str | None = None,
+        fallback_artist: str | None = None,
+    ) -> SpotifyTrack | None:
+        title = _as_text(data.get("title")) or _as_text(data.get("name"))
+        if title is None:
+            return None
+
+        artist_text = (
+            self._embed_artists(data.get("artists"))
+            or _as_text(data.get("subtitle"))
+            or fallback_artist
+            or "Không rõ"
+        )
+
+        track_id: str | None = None
+        uri = data.get("uri")
+        if isinstance(uri, str) and uri.startswith("spotify:track:"):
+            track_id = uri[len("spotify:track:") :]
+        elif isinstance(data.get("id"), str):
+            track_id = str(data["id"])
+
+        url = data.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            if not track_id:
+                return None
+            url = f"https://open.spotify.com/track/{track_id}"
+
+        duration_ms = data.get("duration")
+        duration = None
+        if isinstance(duration_ms, (int, float)) and not isinstance(
+            duration_ms, bool
+        ):
+            duration = max(0, int(duration_ms) // 1000)
+
+        thumbnail = fallback_image or self._embed_image(
+            _dig(data, "visualIdentity", "image")
+        )
+        return SpotifyTrack(
+            title=title,
+            artists=artist_text,
+            duration=duration,
+            url=url,
+            thumbnail=thumbnail,
+        )
+
+    @staticmethod
+    def _embed_artists(value: object) -> str | None:
+        if not isinstance(value, list):
+            return None
+        names = [
+            str(item["name"]).strip()
+            for item in value
+            if isinstance(item, dict) and item.get("name")
+        ]
+        return ", ".join(names) if names else None
+
+    @staticmethod
+    def _embed_image(sources: object) -> str | None:
+        if not isinstance(sources, list):
+            return None
+        candidates = [
+            item
+            for item in sources
+            if isinstance(item, dict)
+            and isinstance(item.get("url"), str)
+            and item["url"].startswith("https://")
+        ]
+        if not candidates:
+            return None
+
+        def area(item: dict[str, Any]) -> int:
+            height = item.get("height") or item.get("maxHeight") or 0
+            width = item.get("width") or item.get("maxWidth") or 0
+            if not isinstance(height, (int, float)):
+                height = 0
+            if not isinstance(width, (int, float)):
+                width = 0
+            return int(height) * int(width)
+
+        return str(max(candidates, key=area)["url"])

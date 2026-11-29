@@ -120,12 +120,6 @@ class MusicResolver:
                 "Đây là link album/playlist Spotify. Hãy dùng /playlist để thêm "
                 "toàn bộ danh sách."
             )
-        if not self.spotify.configured:
-            raise ResolverError(
-                "Bot chưa cấu hình Spotify API. Thêm SPOTIFY_CLIENT_ID và "
-                "SPOTIFY_CLIENT_SECRET vào .env để dùng link Spotify."
-            )
-
         collection = await self.spotify.resolve(
             url, self.config.max_playlist_size
         )
