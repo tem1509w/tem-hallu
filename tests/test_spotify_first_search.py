@@ -144,6 +144,36 @@ class SpotifyFirstSearchTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(resolver._dump_info.await_count, 2)
 
+    async def test_spotify_audio_matches_artist_in_youtube_title(self) -> None:
+        spotify = FakeSpotify(
+            [
+                SpotifyTrack(
+                    title="Song",
+                    artists="Artist",
+                    duration=200,
+                    url="https://open.spotify.com/track/spotify-id",
+                    primary_artist="Artist",
+                )
+            ]
+        )
+        resolver = MusicResolver(
+            SimpleNamespace(ytdlp_timeout_seconds=45),  # type: ignore[arg-type]
+            spotify,  # type: ignore[arg-type]
+        )
+        resolver._dump_info = AsyncMock(
+            return_value=_youtube_payload(
+                title="Artist - Song (Official Audio)",
+                artist="Unknown Channel",
+            )
+        )
+
+        result = await resolver.resolve(
+            "Song Artist", requester_id=5, requester_name="user"
+        )
+
+        self.assertEqual(result.tracks[0].identifier, "youtube-id")
+        self.assertEqual(result.tracks[0].metadata_platform, "Spotify")
+
     async def test_youtube_suffix_searches_youtube_only(self) -> None:
         spotify = FakeSpotify([])
         resolver = MusicResolver(

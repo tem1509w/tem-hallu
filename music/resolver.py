@@ -350,7 +350,10 @@ class MusicResolver:
             spotify_track.primary_artist
             or spotify_track.artists.split(",", maxsplit=1)[0].strip()
         )
-        artist_score = cls._artist_match_score(primary_artist, youtube_track.artist)
+        artist_score = max(
+            cls._artist_match_score(primary_artist, youtube_track.artist),
+            cls._search_match_score(primary_artist, youtube_track.title),
+        )
         duration_score = 0.0
         if spotify_track.duration and youtube_track.duration:
             duration_delta = abs(spotify_track.duration - youtube_track.duration)
