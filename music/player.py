@@ -12,7 +12,13 @@ from discord.ext import commands
 
 from config import Config
 from .embeds import error_embed, now_playing_embed
-from .errors import LastfmError, ResolverError, UserError, VoiceError
+from .errors import (
+    LastfmError,
+    ResolverError,
+    ScrobbleRejected,
+    UserError,
+    VoiceError,
+)
 from .lastfm import LastfmClient
 from .models import GuildSettings, Track
 from .queue import GuildQueue, LoopMode
@@ -53,6 +59,7 @@ class PlaybackSession:
     segment_started_at: float | None = None
     scrobbled: bool = False
     scrobble_attempts: int = 0
+    scrobble_rejected: bool = False
     finished: bool = False
     scrobble_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     watcher: asyncio.Task[Any] | None = None
@@ -542,6 +549,7 @@ class GuildPlayer:
         if (
             schedule_scrobble
             and not session.scrobbled
+            and not session.scrobble_rejected
             and self.lastfm.can_scrobble
             and should_scrobble(
                 session.track.duration,
@@ -748,6 +756,8 @@ class GuildPlayer:
                     success = await self._try_scrobble(session, played)
                     if success or session.scrobbled:
                         return
+                    if session.scrobble_rejected:
+                        return
                     if session.scrobble_attempts >= 3:
                         logger.warning(
                             "Đã thử scrobble 3 lần nhưng thất bại: %s - %s",
@@ -768,6 +778,8 @@ class GuildPlayer:
             return False
         if session.scrobbled:
             return True
+        if session.scrobble_rejected:
+            return False
         if not should_scrobble(
             session.track.duration,
             played_seconds,
@@ -789,6 +801,15 @@ class GuildPlayer:
                 await self.lastfm.scrobble(
                     session.track, session.started_at
                 )
+            except ScrobbleRejected as exc:
+                session.scrobble_rejected = True
+                logger.warning(
+                    "Last.fm không ghi nhận scrobble cho '%s - %s': %s",
+                    session.track.artist,
+                    session.track.title,
+                    exc,
+                )
+                return False
             except LastfmError as exc:
                 logger.warning(
                     "Scrobble thất bại cho '%s - %s': %s",
@@ -820,6 +841,8 @@ class GuildPlayer:
         for attempt in range(max(1, attempts)):
             if session.scrobbled:
                 return True
+            if session.scrobble_rejected:
+                return False
             if await self._try_scrobble(session, played_seconds):
                 return True
             if attempt + 1 < attempts:

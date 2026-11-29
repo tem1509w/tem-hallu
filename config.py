@@ -50,6 +50,18 @@ def _env_optional_int(name: str) -> int | None:
         raise ConfigError(f"{name} phải là số nguyên.") from exc
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = _env(name)
+    if raw is None:
+        return default
+    value = raw.lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"{name} phải là true hoặc false.")
+
+
 def _env_path(name: str) -> Path | None:
     raw = _env(name)
     return Path(raw).expanduser() if raw else None
@@ -95,6 +107,7 @@ class Config:
     lastfm_api_secret: str | None
     lastfm_session_key: str | None
     lastfm_username: str | None
+    lastfm_primary_artist: bool
     spotify_client_id: str | None
     spotify_client_secret: str | None
     dev_guild_id: int | None
@@ -159,6 +172,7 @@ class Config:
             lastfm_api_secret=_env("LASTFM_API_SECRET"),
             lastfm_session_key=_env("LASTFM_SESSION_KEY"),
             lastfm_username=_env("LASTFM_USERNAME"),
+            lastfm_primary_artist=_env_bool("LASTFM_PRIMARY_ARTIST", False),
             spotify_client_id=_env("SPOTIFY_CLIENT_ID"),
             spotify_client_secret=_env("SPOTIFY_CLIENT_SECRET"),
             dev_guild_id=_env_optional_int("DEV_GUILD_ID"),

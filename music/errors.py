@@ -19,5 +19,9 @@ class LastfmError(Exception):
     """Last.fm rejected a request or could not be reached."""
 
 
+class ScrobbleRejected(LastfmError):
+    """Last.fm discarded the scrobble itself (ignoredMessage)."""
+
+
 class SpotifyError(ResolverError):
     """Spotify metadata could not be loaded."""

@@ -222,6 +222,21 @@ Bot scrobble khi:
 
 `/lastfm` hiển thị tổng playcount Last.fm và thống kê local. `/stats` và `/history` chỉ dùng dữ liệu SQLite của bot.
 
+### Bài có nhiều nghệ sĩ
+
+Last.fm ghi **một nghệ sĩ cho mỗi scrobble**, nên không thể cộng một lượt cho nhiều nghệ sĩ. Bot xử lý như sau:
+
+- Mặc định gửi nguyên chuỗi nghệ sĩ và chỉ bỏ phần khách mời `feat.` / `ft.` / `featuring`
+  (ví dụ `Mark Ronson feat. Bruno Mars` → `Mark Ronson`).
+- Đặt `LASTFM_PRIMARY_ARTIST=true` để chỉ gửi nghệ sĩ đầu tiên:
+  `KAROL G, Judeline, rusowsky` → `KAROL G`. Lượt đó **chỉ** tính cho nghệ sĩ đầu.
+- Mặc định để `false` vì tách chuỗi có thể sai với tên ban nhạc chứa dấu phẩy hoặc `&`
+  (`Earth, Wind & Fire`, `Simon & Garfunkel`).
+
+Bot cũng đọc `accepted`/`ignored` trong phản hồi: nếu Last.fm trả `ignored` (artist bị bỏ qua,
+timestamp quá cũ, vượt hạn mức ngày...), bot ghi cảnh báo `không ghi nhận scrobble`, **không**
+log “Đã scrobble” và không thử lại.
+
 ## Spotify
 
 **Không cần API key.** Mặc định bot đọc metadata từ trang nhúng công khai
@@ -319,6 +334,7 @@ Xem `.env.example`. Các biến quan trọng:
 | `MAX_PLAYLIST_SIZE` | `50` | Số bài tối đa mỗi playlist |
 | `DEV_GUILD_ID` | — | Sync slash nhanh vào 1 server |
 | `LASTFM_*` | — | Scrobble/playcount |
+| `LASTFM_PRIMARY_ARTIST` | `false` | Chỉ scrobble nghệ sĩ đầu tiên khi bài có nhiều nghệ sĩ |
 | `SPOTIFY_*` | — | Tùy chọn: Web API (mặc định dùng trang nhúng công khai) |
 
 ## Cấu trúc
