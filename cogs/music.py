@@ -624,44 +624,56 @@ class MusicCog(commands.Cog, name="Music"):
         embed.add_field(
             name="Phát nhạc",
             value=(
-                "`/play <tên hoặc link>` — phát bài hát\n"
-                "`/playlist <link playlist>` — thêm playlist/album\n"
-                f"`{prefix}play <tên>` — dùng bằng prefix"
+                f"`{prefix}play <tên hoặc link>` (alias: `{prefix}p`)\n"
+                f"`{prefix}playlist <link>` (alias: `{prefix}pl`) — playlist, album "
+                "hoặc artist Spotify"
             ),
             inline=False,
         )
         embed.add_field(
             name="Điều khiển",
             value=(
-                "`/pause` `/resume` `/skip` `/stop` `/seek <thời gian>`\n"
-                "`/volume [0-200]` `/loop [off|track|queue]`"
+                f"`{prefix}pause` `{prefix}resume` "
+                f"`{prefix}skip` (alias: `{prefix}next`) `{prefix}stop`\n"
+                f"`{prefix}nowplaying` (alias: `{prefix}np`)\n"
+                f"`{prefix}seek <giây|phút:giây>` "
+                f"`{prefix}volume [0-200]` "
+                f"`{prefix}loop [off|track|queue]` `{prefix}shuffle`"
             ),
             inline=False,
         )
         embed.add_field(
             name="Hàng đợi",
             value=(
-                "`/queue [trang]` `/nowplaying` `/shuffle`\n"
-                "`/remove <vị trí>` `/clear`"
+                f"`{prefix}queue [trang]` (alias: `{prefix}q`)\n"
+                f"`{prefix}remove <vị trí>` `{prefix}clear`"
             ),
             inline=False,
         )
         embed.add_field(
             name="Voice & 24/7",
             value=(
-                "`/join` `/leave`\n"
-                "`/247 on` — tự kết nối lại sau mất mạng/restart\n"
-                "`/247 off` `/247 status`"
+                f"`{prefix}join` `{prefix}leave`\n"
+                f"`{prefix}247 [on|off|status]` "
+                f"(alias: `{prefix}stay`) — bật/tắt/xem trạng thái 24/7"
             ),
             inline=False,
         )
         embed.add_field(
             name="Last.fm",
             value=(
-                "`/lastfm` — xem playcount Last.fm và thống kê server\n"
-                "`/stats` — thống kê lượt phát local\n"
-                "`/history` — lịch sử phát gần đây\n"
+                f"`{prefix}lastfm` (alias: `{prefix}fm`) — Last.fm và scrobble\n"
+                f"`{prefix}stats` — thống kê lượt phát\n"
+                f"`{prefix}history` — lịch sử phát gần đây\n"
                 "Bot tự scrobble khi bài đủ ngưỡng nghe (1/2 bài, tối đa 4 phút)."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Trợ giúp",
+            value=(
+                f"`{prefix}help` — xem danh sách lệnh này. "
+                "Các lệnh slash `/...` cũng dùng được."
             ),
             inline=False,
         )

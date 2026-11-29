@@ -284,7 +284,9 @@ Khi đã có credentials, bot tự dùng Web API thay cho trang nhúng.
 | `/stats`, `/history` | Thống kê và lịch sử local |
 | `/help` | Hướng dẫn |
 
-Prefix tương đương: `m!play ...`, `m!247 on`, v.v. Alias tiện dụng: `m!p`, `m!np`, `m!q`, `m!pl`, `m!fm`.
+Tất cả lệnh trên cũng dùng được với prefix đã cấu hình, ví dụ `m!play ...`,
+`m!247 on`, `m!help`. Alias: `m!p`, `m!pl`, `m!next`, `m!np`, `m!q`,
+`m!stay`, `m!fm`.
 
 ## Cách 24/7 hoạt động
 
