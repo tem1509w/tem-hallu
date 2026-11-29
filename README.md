@@ -4,10 +4,10 @@ Bot nhạc Discord viết bằng Python 3.11+, dùng `discord.py`, `yt-dlp` và 
 
 ## Tính năng
 
-- **Đa nền tảng**: link YouTube/YouTube Music, SoundCloud, Bandcamp, Vimeo, Twitch, Mixcloud, Audius, link audio trực tiếp và các trang yt-dlp hỗ trợ. Tìm kiếm mặc định trên YouTube.
+- **Đa nền tảng**: link YouTube/YouTube Music, SoundCloud, Bandcamp, Vimeo, Twitch, Mixcloud, Audius, link audio trực tiếp và các trang yt-dlp hỗ trợ. Tìm kiếm so độ khớp ký tự của Spotify/YouTube, ưu tiên Spotify khi ngang nhau và chỉ dùng YouTube nếu khớp hơn. Metadata Spotify chỉ gắn khi audio YouTube khớp; nếu không có audio tương ứng, bot báo lỗi thay vì phát nhầm bài. Thêm `**yt` hoặc `**sp` vào cuối truy vấn để ép nguồn tìm.
 - **Spotify**: đọc metadata bài hát/album/playlist rồi ghép sang nguồn phát tương ứng (Spotify không cho bot stream trực tiếp qua API). Mặc định dùng trang nhúng công khai nên **không cần API key**; nếu có Client ID/Secret thì dùng Web API.
-- **Last.fm scrobbling**: cập nhật now playing, tự scrobble khi nghe đủ ngưỡng, xem playcount của tài khoản và thống kê scrobble của bot.
-- **Player cơ bản**: play, playlist, pause, resume, skip, stop, queue, nowplaying, loop (off/track/queue), shuffle, seek, volume, remove, clear, lịch sử.
+- **Last.fm cá nhân**: mỗi người dùng Discord liên kết Last.fm riêng; now playing và scrobble chỉ gửi vào tài khoản của người đã yêu cầu bài. Có thống kê cá nhân, thống kê server và lịch sử riêng tư.
+- **Player cơ bản**: play, playlist, pause, resume, skip, stop, queue, nowplaying, album, artist, loop (off/track/queue), shuffle, seek, volume, remove, clear, lịch sử.
 - **24/7**: lưu kênh voice vào SQLite; tự kết nối lại có backoff khi mất kết nối; tự vào lại kênh sau khi restart. Có lệnh bật/tắt và xem trạng thái.
 - Slash command và prefix command (mặc định `m!`).
 
@@ -18,7 +18,7 @@ Bot nhạc Discord viết bằng Python 3.11+, dùng `discord.py`, `yt-dlp` và 
 - `yt-dlp` (được cài từ `requirements.txt`)
 - `libopus` cho Discord voice
 - Bot token từ Discord Developer Portal
-- Last.fm API account nếu muốn scrobble
+- Last.fm API key/secret nếu muốn người dùng liên kết và scrobble tài khoản của mình
 - Spotify Client ID/Secret: **không bắt buộc** (mặc định bot đọc trang nhúng công khai)
 
 ### Windows
@@ -96,7 +96,7 @@ LOG_LEVEL=INFO
 
 `DEV_GUILD_ID` là ID server test (bật Developer Mode → chuột phải server → Copy Server ID), giúp slash command hiện ngay thay vì chờ tới 1 giờ.
 
-Nếu cần Last.fm thì thêm `LASTFM_API_KEY`, `LASTFM_API_SECRET`, `LASTFM_SESSION_KEY`, `LASTFM_USERNAME`. Spotify không bắt buộc: mặc định bot đọc trang nhúng công khai; chỉ điền `SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET` khi tài khoản tạo app có Spotify Premium.
+Nếu cần Last.fm thì thêm `LASTFM_API_KEY` và `LASTFM_API_SECRET`; từng người tự liên kết bằng `/lastfm link`. Không đặt session key hay username chung trong `.env`. Tìm kiếm tên bài dùng catalog Spotify công khai không cần Web API key và so độ khớp ký tự với kết quả YouTube; Spotify được ưu tiên khi ngang điểm, YouTube chỉ được chọn khi khớp hơn. Thêm `**yt` hoặc `**sp` cuối truy vấn để ép nguồn. Các link Spotify vẫn dùng chế độ metadata hiện có.
 
 ### 3. Gắn volume cho SQLite
 
@@ -131,7 +131,8 @@ Trong server test, vào một voice channel rồi:
 1. `/play never gonna give you up` — bot join và phát.
 2. `/queue`, `/nowplaying`, `/pause`, `/skip`, `/volume 50`.
 3. `/247 on` — bot ở lại kênh. Redeploy service, bot phải tự vào lại kênh đó.
-4. `/lastfm` — xem playcount và số scrobble.
+4. `/lastfm link` — liên kết Last.fm cá nhân; cấp quyền rồi dùng `/lastfm finish`.
+5. `/lastfm`, `/stats`, `/history` — xem profile, thống kê và lịch sử của bạn; số liệu server hiển thị riêng.
 
 Xem log ở **Deployments** → **View Logs**, hoặc `railway logs`.
 
@@ -195,20 +196,11 @@ LASTFM_API_KEY=...
 LASTFM_API_SECRET=...
 ```
 
-### 2. Lấy session key
+### 2. Mỗi người dùng liên kết riêng
 
-```powershell
-python scripts/lastfm_auth.py
-```
+Sau khi bot chạy, trong Discord dùng `/lastfm link` (hoặc prefix command tương ứng). Mở link xác thực được gửi riêng/ephemeral, bấm **Authorize**, rồi chạy `/lastfm finish`. Có thể gỡ bằng `/lastfm unlink`.
 
-Script mở link ủy quyền Last.fm, sau khi bấm **Authorize** sẽ in ra:
-
-```dotenv
-LASTFM_SESSION_KEY=...
-LASTFM_USERNAME=...
-```
-
-Thêm hai dòng đó vào `.env`. Session key là bí mật; không commit `.env`.
+Session key được lưu riêng theo Discord user ID trong SQLite; không đưa key vào `.env` hay log. Người chưa liên kết sẽ không scrobble vào tài khoản của người khác. Cần giữ volume `DATABASE_PATH` khi deploy để lưu liên kết qua restart.
 
 ### Ngưỡng scrobble
 
@@ -226,12 +218,12 @@ Bot scrobble khi:
 
 Last.fm ghi **một nghệ sĩ cho mỗi scrobble**, nên không thể cộng một lượt cho nhiều nghệ sĩ. Bot xử lý như sau:
 
-- Mặc định gửi nguyên chuỗi nghệ sĩ và chỉ bỏ phần khách mời `feat.` / `ft.` / `featuring`
-  (ví dụ `Mark Ronson feat. Bruno Mars` → `Mark Ronson`).
-- Đặt `LASTFM_PRIMARY_ARTIST=true` để chỉ gửi nghệ sĩ đầu tiên:
-  `KAROL G, Judeline, rusowsky` → `KAROL G`. Lượt đó **chỉ** tính cho nghệ sĩ đầu.
-- Mặc định để `false` vì tách chuỗi có thể sai với tên ban nhạc chứa dấu phẩy hoặc `&`
-  (`Earth, Wind & Fire`, `Simon & Garfunkel`).
+- Với Spotify, bot lấy nghệ sĩ đầu từ metadata có cấu trúc (không cắt nhầm dấu phẩy trong tên nghệ sĩ):
+  `Lu, Willistic, datfitzx` → nghệ sĩ scrobble `Lu`. Các nghệ sĩ còn lại không được tính lượt đó.
+- Nếu metadata Spotify có album, bot gửi cả tên album lên Last.fm.
+- Với nguồn khác, mặc định giữ credit nghệ sĩ như trước và bỏ phần khách mời `feat.` / `ft.` /
+  `featuring`. Đặt `LASTFM_PRIMARY_ARTIST=true` để chỉ gửi nghệ sĩ đầu tiên, ví dụ
+  `KAROL G, Judeline, rusowsky` → `KAROL G`.
 
 Bot cũng đọc `accepted`/`ignored` trong phản hồi: nếu Last.fm trả `ignored` (artist bị bỏ qua,
 timestamp quá cũ, vượt hạn mức ngày...), bot ghi cảnh báo `không ghi nhận scrobble`, **không**
@@ -274,7 +266,7 @@ Khi đã có credentials, bot tự dùng Web API thay cho trang nhúng.
 | `/skip`, `/stop` | Bỏ qua / dừng và xóa queue |
 | `/seek <90 hoặc 1:30>` | Tua bài hiện tại |
 | `/volume [0-200]` | Xem/đổi âm lượng |
-| `/loop [off/track/queue]` | Xem/đổi chế độ lặp |
+| `/loop [off/track/queue] [số_lượt]` | Lặp track hoặc queue; số lượt tính cả lượt đầu |
 | `/queue [trang]` | Xem hàng đợi |
 | `/nowplaying` | Bài đang phát |
 | `/shuffle`, `/remove <vị trí>`, `/clear` | Quản lý hàng đợi |
@@ -285,8 +277,9 @@ Khi đã có credentials, bot tự dùng Web API thay cho trang nhúng.
 | `/help` | Hướng dẫn |
 
 Tất cả lệnh trên cũng dùng được với prefix đã cấu hình, ví dụ `m!play ...`,
-`m!247 on`, `m!help`. Alias: `m!p`, `m!pl`, `m!next`, `m!np`, `m!q`,
-`m!stay`, `m!fm`.
+`m!247 on`, `m!help`. Ví dụ `m!loop track 10` phát cùng track tổng cộng 10 lượt;
+`m!loop queue 20` phát queue tổng cộng 20 vòng. Bỏ số lượt để lặp vô hạn.
+Alias: `m!p`, `m!pl`, `m!next`, `m!np`, `m!q`, `m!stay`, `m!fm`.
 
 ## Cách 24/7 hoạt động
 
@@ -336,7 +329,7 @@ Xem `.env.example`. Các biến quan trọng:
 | `MAX_PLAYLIST_SIZE` | `50` | Số bài tối đa mỗi playlist |
 | `DEV_GUILD_ID` | — | Sync slash nhanh vào 1 server |
 | `LASTFM_*` | — | Scrobble/playcount |
-| `LASTFM_PRIMARY_ARTIST` | `false` | Chỉ scrobble nghệ sĩ đầu tiên khi bài có nhiều nghệ sĩ |
+| `LASTFM_PRIMARY_ARTIST` | `false` | Chỉ chọn nghệ sĩ đầu cho nguồn ngoài Spotify (Spotify luôn chọn nghệ sĩ chính) |
 | `SPOTIFY_*` | — | Tùy chọn: Web API (mặc định dùng trang nhúng công khai) |
 
 ## Cấu trúc

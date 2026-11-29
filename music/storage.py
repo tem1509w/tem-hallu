@@ -36,6 +36,16 @@ CREATE INDEX IF NOT EXISTS idx_play_history_guild_started
     ON play_history (guild_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_play_history_guild_scrobbled
     ON play_history (guild_id, scrobbled);
+
+CREATE INDEX IF NOT EXISTS idx_play_history_guild_user_started
+    ON play_history (guild_id, user_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS lastfm_accounts (
+    discord_user_id TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    session_key TEXT NOT NULL,
+    linked_at TEXT NOT NULL
+);
 """
 
 
@@ -219,6 +229,53 @@ class Database:
 
         await self._run(execute)
 
+    async def get_user_stats(
+        self, guild_id: int, user_id: int, top_limit: int = 5
+    ) -> GuildStats:
+        def query_counts(conn: sqlite3.Connection) -> tuple[int, int, float]:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_plays,
+                    COALESCE(SUM(scrobbled), 0) AS scrobbled_plays,
+                    COALESCE(SUM(played_seconds), 0) AS listen_seconds
+                FROM play_history
+                WHERE guild_id = ? AND user_id = ?
+                """,
+                (str(guild_id), str(user_id)),
+            ).fetchone()
+            if row is None:
+                return 0, 0, 0.0
+            return (
+                int(row["total_plays"]),
+                int(row["scrobbled_plays"]),
+                float(row["listen_seconds"]),
+            )
+
+        def query_top(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                """
+                SELECT title, artist, platform, COUNT(*) AS plays,
+                       COALESCE(SUM(played_seconds), 0) AS listen_seconds
+                FROM play_history
+                WHERE guild_id = ? AND user_id = ?
+                GROUP BY title, artist, platform
+                ORDER BY plays DESC, MAX(started_at) DESC
+                LIMIT ?
+                """,
+                (str(guild_id), str(user_id), top_limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        total, scrobbled, listen = await self._run(query_counts)
+        top = await self._run(query_top)
+        return GuildStats(
+            total_plays=total,
+            scrobbled_plays=scrobbled,
+            listen_seconds=listen,
+            top_tracks=top,
+        )
+
     async def get_guild_stats(self, guild_id: int, top_limit: int = 5) -> GuildStats:
         def query_counts(conn: sqlite3.Connection) -> tuple[int, int, float]:
             row = conn.execute(
@@ -281,3 +338,73 @@ class Database:
             return [dict(row) for row in rows]
 
         return await self._run(query)
+
+    async def recent_user_history(
+        self, guild_id: int, user_id: int, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        def query(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                """
+                SELECT title, artist, platform, played_seconds, scrobbled, started_at
+                FROM play_history
+                WHERE guild_id = ? AND user_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (str(guild_id), str(user_id), max(1, min(limit, 50))),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return await self._run(query)
+
+    async def get_lastfm_account(
+        self, discord_user_id: int
+    ) -> dict[str, str] | None:
+        def query(conn: sqlite3.Connection) -> dict[str, str] | None:
+            row = conn.execute(
+                """
+                SELECT username, session_key
+                FROM lastfm_accounts
+                WHERE discord_user_id = ?
+                """,
+                (str(discord_user_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "username": str(row["username"]),
+                "session_key": str(row["session_key"]),
+            }
+
+        return await self._run(query)
+
+    async def save_lastfm_account(
+        self, discord_user_id: int, username: str, session_key: str
+    ) -> None:
+        def execute(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO lastfm_accounts
+                    (discord_user_id, username, session_key, linked_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(discord_user_id) DO UPDATE SET
+                    username = excluded.username,
+                    session_key = excluded.session_key,
+                    linked_at = excluded.linked_at
+                """,
+                (str(discord_user_id), username, session_key, utc_now_iso()),
+            )
+            conn.commit()
+
+        await self._run(execute)
+
+    async def delete_lastfm_account(self, discord_user_id: int) -> bool:
+        def execute(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                "DELETE FROM lastfm_accounts WHERE discord_user_id = ?",
+                (str(discord_user_id),),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+        return await self._run(execute)

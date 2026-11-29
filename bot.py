@@ -71,7 +71,7 @@ class MusicBot(commands.Bot):
         )
         self.config = config
         self.database = Database(config.database_path)
-        self.lastfm = LastfmClient(config)
+        self.lastfm = LastfmClient(config, self.database)
         self.spotify = SpotifyClient(config)
         self.resolver = MusicResolver(config, self.spotify)
         self.service = MusicService(

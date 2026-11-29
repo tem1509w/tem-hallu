@@ -2,18 +2,29 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
+from spotify_scraper import (
+    Album as SpotifyCatalogueAlbum,
+    Artist as SpotifyCatalogueArtist,
+    AsyncSpotifyClient,
+    SpotifyScraperError,
+    Track as SpotifyCatalogueTrack,
+)
 
 from config import Config
 from .errors import SpotifyError
 
+logger = logging.getLogger(__name__)
+
 SPOTIFY_URL_RE = re.compile(
-    r"^https?://open\.spotify\.com/(?:intl-[A-Za-z-]+/)?(track|album|playlist|artist)/([A-Za-z0-9]+)",
+    r"^https?://open\.spotify\.com/(?:intl-[A-Za-z-]+/)?"
+    r"(track|album|playlist|artist)/([A-Za-z0-9]+)/?(?:[?#].*)?$",
     re.IGNORECASE,
 )
 SPOTIFY_URI_RE = re.compile(
@@ -54,7 +65,7 @@ def _dig(data: object, *keys: str) -> object:
 
 def parse_spotify_url(value: str) -> tuple[str, str] | None:
     text = value.strip()
-    match = SPOTIFY_URL_RE.match(text) or SPOTIFY_URI_RE.match(text)
+    match = SPOTIFY_URL_RE.fullmatch(text) or SPOTIFY_URI_RE.fullmatch(text)
     if not match:
         return None
     return match.group(1).lower(), match.group(2)
@@ -67,6 +78,8 @@ class SpotifyTrack:
     duration: int | None
     url: str
     thumbnail: str | None = None
+    primary_artist: str | None = None
+    album: str | None = None
 
 
 @dataclass(slots=True)
@@ -86,6 +99,7 @@ class SpotifyClient:
         self._session: aiohttp.ClientSession | None = None
         self._token: str | None = None
         self._token_expires_at = 0.0
+        self._public_client: AsyncSpotifyClient | None = None
 
     @property
     def configured(self) -> bool:
@@ -103,6 +117,133 @@ class SpotifyClient:
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
+        if self._public_client is not None:
+            await self._public_client.aclose()
+            self._public_client = None
+
+    def _get_public_client(self) -> AsyncSpotifyClient:
+        if self._public_client is None:
+            self._public_client = AsyncSpotifyClient(
+                timeout=12,
+                locale="en-US",
+                max_concurrency=2,
+            )
+        return self._public_client
+
+    @staticmethod
+    def _map_catalogue_track(result: SpotifyCatalogueTrack) -> SpotifyTrack | None:
+        title = result.name.strip()
+        if not title:
+            return None
+        artists = [
+            artist.name.strip()
+            for artist in result.artists
+            if artist.name.strip()
+        ]
+        images = list(result.images)
+        if not images and result.album is not None:
+            images = list(result.album.images)
+        thumbnail = next(
+            (
+                image.url
+                for image in reversed(images)
+                if image.url.startswith("https://")
+            ),
+            None,
+        )
+        return SpotifyTrack(
+            title=title,
+            artists=", ".join(artists) or "Không rõ",
+            duration=max(0, result.duration_ms // 1000),
+            url=result.url,
+            thumbnail=thumbnail,
+            primary_artist=artists[0] if artists else None,
+            album=(
+                result.album.name.strip()
+                if result.album and result.album.name.strip()
+                else None
+            ),
+        )
+
+    async def search_tracks(
+        self, query: str, *, limit: int = 1
+    ) -> list[SpotifyTrack]:
+        try:
+            results = await self._get_public_client().search(
+                query,
+                types=("track",),
+                limit=max(1, min(limit, 10)),
+            )
+        except SpotifyScraperError as exc:
+            raise SpotifyError(f"Spotify public search failed: {exc}") from exc
+
+        tracks: list[SpotifyTrack] = []
+        for result in results.tracks:
+            track = self._map_catalogue_track(result)
+            if track is not None:
+                tracks.append(track)
+        return tracks
+
+    async def get_track_metadata(
+        self, source_url: str, *, title: str, artist: str
+    ) -> SpotifyCatalogueTrack:
+        parsed = parse_spotify_url(source_url)
+        if parsed is not None and parsed[0] == "track":
+            try:
+                return await self._get_public_client().get_track(parsed[1])
+            except SpotifyScraperError as exc:
+                raise SpotifyError(
+                    f"Không tải được thông tin track Spotify: {exc}"
+                ) from exc
+
+        wanted_title = self._normalize_metadata_text(title)
+        wanted_artists = {
+            self._normalize_metadata_text(name)
+            for name in artist.split(",")
+            if name.strip()
+        }
+        query = f"{artist} {title}".strip()
+        try:
+            results = await self._get_public_client().search(
+                query, types=("track",), limit=10
+            )
+        except SpotifyScraperError as exc:
+            raise SpotifyError(f"Không tìm được track trên Spotify: {exc}") from exc
+
+        for candidate in results.tracks:
+            if self._normalize_metadata_text(candidate.name) != wanted_title:
+                continue
+            if any(
+                self._normalize_metadata_text(candidate_artist.name)
+                in wanted_artists
+                for candidate_artist in candidate.artists
+            ):
+                return candidate
+
+        raise SpotifyError(
+            "Không tìm thấy track Spotify khớp chính xác với bài đang phát. "
+            "Thử phát bằng link Spotify rồi chạy lại lệnh."
+        )
+
+    async def get_album_info(self, album_id: str) -> SpotifyCatalogueAlbum:
+        try:
+            return await self._get_public_client().get_album(album_id)
+        except SpotifyScraperError as exc:
+            raise SpotifyError(
+                f"Không tải được thông tin album Spotify: {exc}"
+            ) from exc
+
+    async def get_artist_info(self, artist_id: str) -> SpotifyCatalogueArtist:
+        try:
+            return await self._get_public_client().get_artist(artist_id)
+        except SpotifyScraperError as exc:
+            raise SpotifyError(
+                f"Không tải được thông tin nghệ sĩ Spotify: {exc}"
+            ) from exc
+
+    @staticmethod
+    def _normalize_metadata_text(value: str) -> str:
+        return " ".join(value.casefold().split())
 
     async def _get_token(self, *, force: bool = False) -> str:
         if not self.configured:
@@ -329,8 +470,10 @@ class SpotifyClient:
 
         album = data.get("album")
         thumbnail = fallback_image
+        album_title = None
         if isinstance(album, dict):
             thumbnail = self._first_image(album.get("images")) or thumbnail
+            album_title = _as_text(album.get("name"))
 
         external = data.get("external_urls")
         spotify_url = None
@@ -354,6 +497,8 @@ class SpotifyClient:
             duration=duration,
             url=spotify_url,
             thumbnail=thumbnail,
+            primary_artist=artists[0] if artists else None,
+            album=album_title,
         )
 
     @staticmethod
@@ -414,20 +559,42 @@ class SpotifyClient:
     async def _resolve_public(
         self, kind: str, spotify_id: str, max_tracks: int
     ) -> SpotifyCollection:
-        entity = await self._fetch_embed(kind, spotify_id)
-
         if kind == "track":
+            try:
+                public_track = await self._get_public_client().get_track(spotify_id)
+            except SpotifyScraperError as exc:
+                logger.warning(
+                    "Không lấy được metadata Spotify công khai cho track %s; "
+                    "fallback sang trang nhúng: %s",
+                    spotify_id,
+                    exc,
+                )
+            else:
+                track = self._map_catalogue_track(public_track)
+                if track is not None:
+                    return SpotifyCollection(
+                        kind=kind, title=track.title, tracks=[track]
+                    )
+
+            entity = await self._fetch_embed(kind, spotify_id)
             track = self._map_embed_track(entity)
             if track is None:
                 raise SpotifyError("Không đọc được thông tin bài hát Spotify.")
             return SpotifyCollection(kind=kind, title=track.title, tracks=[track])
 
+        entity = await self._fetch_embed(kind, spotify_id)
         cover = self._embed_image(
             _dig(entity, "coverArt", "sources")
         ) or self._embed_image(_dig(entity, "visualIdentity", "image"))
-        album_artist = self._embed_artists(entity.get("artists")) or _as_text(
-            entity.get("subtitle")
+        artist_names = self._embed_artist_names(entity.get("artists"))
+        album_artist = ", ".join(artist_names) or _as_text(entity.get("subtitle"))
+        album_primary_artist = artist_names[0] if artist_names else None
+        title = (
+            _as_text(entity.get("name"))
+            or _as_text(entity.get("title"))
+            or "Spotify"
         )
+        fallback_album = title if kind == "album" else None
 
         raw_items = entity.get("trackList")
         if not isinstance(raw_items, list):
@@ -441,7 +608,13 @@ class SpotifyClient:
                 continue
             if item.get("entityType") not in {None, "track"}:
                 continue
-            mapped = self._map_embed_track(item, cover, album_artist)
+            mapped = self._map_embed_track(
+                item,
+                fallback_image=cover,
+                fallback_artist=album_artist,
+                fallback_primary_artist=album_primary_artist,
+                fallback_album=fallback_album,
+            )
             if mapped is not None:
                 tracks.append(mapped)
             if len(tracks) >= max_tracks:
@@ -449,11 +622,6 @@ class SpotifyClient:
 
         if not tracks:
             raise SpotifyError("Không tìm thấy bài hát nào trong nội dung Spotify.")
-        title = (
-            _as_text(entity.get("name"))
-            or _as_text(entity.get("title"))
-            or "Spotify"
-        )
         return SpotifyCollection(
             kind=kind,
             title=title,
@@ -466,17 +634,19 @@ class SpotifyClient:
         data: dict[str, Any],
         fallback_image: str | None = None,
         fallback_artist: str | None = None,
+        fallback_primary_artist: str | None = None,
+        fallback_album: str | None = None,
     ) -> SpotifyTrack | None:
         title = _as_text(data.get("title")) or _as_text(data.get("name"))
         if title is None:
             return None
 
-        artist_text = (
-            self._embed_artists(data.get("artists"))
-            or _as_text(data.get("subtitle"))
-            or fallback_artist
-            or "Không rõ"
-        )
+        artist_names = self._embed_artist_names(data.get("artists"))
+        artist_text = ", ".join(artist_names)
+        if not artist_text:
+            artist_text = (
+                _as_text(data.get("subtitle")) or fallback_artist or "Không rõ"
+            )
 
         track_id: str | None = None
         uri = data.get("uri")
@@ -501,24 +671,37 @@ class SpotifyClient:
         thumbnail = fallback_image or self._embed_image(
             _dig(data, "visualIdentity", "image")
         )
+        album_data = data.get("albumOfTrack") or data.get("album")
+        album_title = (
+            _as_text(_dig(album_data, "name"))
+            or _as_text(_dig(album_data, "title"))
+            or fallback_album
+        )
         return SpotifyTrack(
             title=title,
             artists=artist_text,
             duration=duration,
             url=url,
             thumbnail=thumbnail,
+            primary_artist=(
+                artist_names[0]
+                if artist_names
+                else fallback_primary_artist
+            ),
+            album=album_title,
         )
 
     @staticmethod
-    def _embed_artists(value: object) -> str | None:
+    def _embed_artist_names(value: object) -> list[str]:
         if not isinstance(value, list):
-            return None
-        names = [
+            return []
+        return [
             str(item["name"]).strip()
             for item in value
-            if isinstance(item, dict) and item.get("name")
+            if isinstance(item, dict)
+            and isinstance(item.get("name"), str)
+            and item["name"].strip()
         ]
-        return ", ".join(names) if names else None
 
     @staticmethod
     def _embed_image(sources: object) -> str | None:

@@ -58,6 +58,9 @@ class Track:
     requester_name: str = "Không rõ"
     source_url: str | None = None
     identifier: str | None = None
+    primary_artist: str | None = None
+    album: str | None = None
+    metadata_platform: str | None = None
 
     @property
     def page_url(self) -> str:

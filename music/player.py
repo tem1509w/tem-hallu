@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Coroutine
 
@@ -114,6 +115,11 @@ class GuildPlayer:
         self.resolver = resolver
         self.queue = GuildQueue(config.max_queue_size)
         self.loop_mode = LoopMode.OFF
+        self._track_plays_remaining: int | None = None
+        self._queue_cycles_remaining: int | None = None
+        self._queue_loop_snapshot: tuple[Track, ...] | None = None
+        self._queue_cycle_tracks_remaining: int | None = None
+        self._queue_repeat_tracks: deque[Track] = deque()
         self.auto_247 = settings.auto_247
         self.desired_channel_id = settings.voice_channel_id
 
@@ -156,6 +162,26 @@ class GuildPlayer:
     def is_connected(self) -> bool:
         return bool(self._voice and self._voice.is_connected())
 
+    @property
+    def loop_label(self) -> str:
+        if (
+            self.loop_mode is LoopMode.TRACK
+            and self._track_plays_remaining is not None
+        ):
+            return (
+                f"{self.loop_mode.label} "
+                f"(còn {self._track_plays_remaining} lượt)"
+            )
+        if (
+            self.loop_mode is LoopMode.QUEUE
+            and self._queue_cycles_remaining is not None
+        ):
+            return (
+                f"{self.loop_mode.label} "
+                f"(còn {self._queue_cycles_remaining} vòng)"
+            )
+        return self.loop_mode.label
+
     def current_position(self) -> float:
         return self._session.position() if self._session else 0.0
 
@@ -167,9 +193,58 @@ class GuildPlayer:
             color=self.config.embed_color,
             position=self.current_position(),
             queue_length=len(self.queue),
-            loop_label=self.loop_mode.label,
+            loop_label=self.loop_label,
             volume=self._volume,
         )
+
+    def _reset_loop_counts_locked(self) -> None:
+        self._track_plays_remaining = None
+        self._queue_cycles_remaining = None
+        self._queue_loop_snapshot = None
+        self._queue_cycle_tracks_remaining = None
+        self._queue_repeat_tracks.clear()
+
+    def _disable_loop_locked(self) -> None:
+        self.loop_mode = LoopMode.OFF
+        self._reset_loop_counts_locked()
+
+    def _ensure_queue_loop_snapshot_locked(self, first_track: Track) -> None:
+        if (
+            self.loop_mode is not LoopMode.QUEUE
+            or self._queue_cycles_remaining is None
+            or self._queue_loop_snapshot is not None
+        ):
+            return
+        snapshot = (first_track, *self.queue.snapshot())
+        self._queue_loop_snapshot = snapshot
+        self._queue_cycle_tracks_remaining = len(snapshot)
+
+    def _advance_queue_loop_locked(self) -> None:
+        if self._queue_cycles_remaining is None:
+            return
+        if self._queue_cycle_tracks_remaining is None:
+            return
+
+        self._queue_cycle_tracks_remaining -= 1
+        if self._queue_cycle_tracks_remaining > 0:
+            return
+
+        self._queue_cycles_remaining -= 1
+        if self._queue_cycles_remaining <= 0 or not self._queue_loop_snapshot:
+            self._disable_loop_locked()
+            return
+
+        self._queue_repeat_tracks.extend(self._queue_loop_snapshot)
+        self._queue_cycle_tracks_remaining = len(self._queue_loop_snapshot)
+
+    def _advance_track_loop_locked(self) -> bool:
+        if self._track_plays_remaining is None:
+            return True
+        if self._track_plays_remaining > 1:
+            self._track_plays_remaining -= 1
+            return True
+        self._disable_loop_locked()
+        return False
 
     # ------------------------------------------------------------------
     # Background task helpers / notifications
@@ -279,8 +354,16 @@ class GuildPlayer:
                     "1",
                     "-reconnect_streamed",
                     "1",
+                    "-reconnect_on_network_error",
+                    "1",
+                    "-reconnect_on_http_error",
+                    "5xx",
+                    "-reconnect_max_retries",
+                    "6",
                     "-reconnect_delay_max",
                     "5",
+                    "-reconnect_delay_total_max",
+                    "30",
                 ]
             )
         if start_at > 0:
@@ -350,7 +433,11 @@ class GuildPlayer:
         if session.watcher is not None and not session.watcher.done():
             session.watcher.cancel()
         session.watcher = None
-        if session.scrobbled or not self.lastfm.can_scrobble:
+        if (
+            session.scrobbled
+            or not self.lastfm.can_scrobble
+            or session.track.requester_id is None
+        ):
             return
         session.watcher = self._spawn(self._watch_scrobble(session))
 
@@ -454,16 +541,23 @@ class GuildPlayer:
 
         failures = 0
         while True:
-            track = self.queue.pop_next()
+            track = (
+                self._queue_repeat_tracks.popleft()
+                if self._queue_repeat_tracks
+                else self.queue.pop_next()
+            )
             if track is None:
                 return
+            self._ensure_queue_loop_snapshot_locked(track)
             try:
                 await self._start_new_track_locked(track)
             except VoiceError as exc:
+                self._advance_queue_loop_locked()
                 logger.warning("Dừng queue do lỗi voice: %s", exc)
                 await self._notify(error_embed(str(exc)))
                 return
             except Exception as exc:
+                self._advance_queue_loop_locked()
                 failures += 1
                 logger.warning(
                     "Bỏ qua '%s' do lỗi phát: %s", track.title, exc
@@ -502,10 +596,15 @@ class GuildPlayer:
             await self._finalize_session_locked(session)
             self._session = None
 
-            if self.loop_mode is LoopMode.TRACK:
+            if (
+                self.loop_mode is LoopMode.TRACK
+                and self._advance_track_loop_locked()
+            ):
                 try:
                     await self._start_new_track_locked(session.track)
                 except Exception as exc:
+                    if self._track_plays_remaining is not None:
+                        self._disable_loop_locked()
                     logger.warning(
                         "Không loop lại được '%s': %s", session.track.title, exc
                     )
@@ -521,8 +620,11 @@ class GuildPlayer:
                     return
 
             if self.loop_mode is LoopMode.QUEUE:
-                if not self.queue.add(session.track):
-                    logger.warning("Hàng đợi đầy, bỏ qua loop queue một bài.")
+                if self._queue_cycles_remaining is None:
+                    if not self.queue.add(session.track):
+                        logger.warning("Hàng đợi đầy, bỏ qua loop queue một bài.")
+                else:
+                    self._advance_queue_loop_locked()
 
             await self._play_next_locked(announce=True)
 
@@ -551,6 +653,8 @@ class GuildPlayer:
             and not session.scrobbled
             and not session.scrobble_rejected
             and self.lastfm.can_scrobble
+            and await self.lastfm.get_linked_account(session.track.requester_id)
+            is not None
             and should_scrobble(
                 session.track.duration,
                 session.played_seconds,
@@ -572,6 +676,16 @@ class GuildPlayer:
                     self._voice.stop()
             session.accumulate()
             await self._finalize_session_locked(session)
+            if (
+                self.loop_mode is LoopMode.TRACK
+                and self._track_plays_remaining is not None
+            ):
+                self._disable_loop_locked()
+            elif (
+                self.loop_mode is LoopMode.QUEUE
+                and self._queue_cycles_remaining is not None
+            ):
+                self._advance_queue_loop_locked()
             self._session = None
             self._paused = False
             await self._play_next_locked(announce=True)
@@ -580,7 +694,11 @@ class GuildPlayer:
     async def stop(self) -> int:
         async with self._lock:
             session = self._session
-            if session is None and self.queue.is_empty:
+            if (
+                session is None
+                and self.queue.is_empty
+                and not self._queue_repeat_tracks
+            ):
                 raise UserError("Không có gì đang phát để dừng.")
             self._audio_token += 1
             if self._voice is not None and self._voice.is_connected():
@@ -589,6 +707,11 @@ class GuildPlayer:
             if session is not None:
                 session.accumulate()
                 await self._finalize_session_locked(session)
+            if (
+                self._track_plays_remaining is not None
+                or self._queue_cycles_remaining is not None
+            ):
+                self._disable_loop_locked()
             self._session = None
             self._paused = False
             removed = self.queue.clear()
@@ -704,9 +827,28 @@ class GuildPlayer:
         )
         self._spawn(self._safe_now_playing(session))
 
-    async def set_loop(self, mode: LoopMode) -> LoopMode:
+    async def set_loop(
+        self, mode: LoopMode, count: int | None = None
+    ) -> LoopMode:
+        if count is not None and count < 1:
+            raise UserError("Số lượt loop phải lớn hơn 0.")
+        if mode is LoopMode.OFF and count is not None:
+            raise UserError("Không nhập số lượt khi tắt loop.")
+
         async with self._lock:
+            self._reset_loop_counts_locked()
             self.loop_mode = mode
+            if mode is LoopMode.TRACK:
+                self._track_plays_remaining = count
+            elif mode is LoopMode.QUEUE and count is not None:
+                self._queue_cycles_remaining = count
+                tracks = (
+                    ([self.current] if self.current is not None else [])
+                    + self.queue.snapshot()
+                )
+                if tracks:
+                    self._queue_loop_snapshot = tuple(tracks)
+                    self._queue_cycle_tracks_remaining = len(tracks)
             return self.loop_mode
 
     async def set_volume(self, volume: int) -> int:
@@ -719,11 +861,33 @@ class GuildPlayer:
 
     async def remove(self, index: int) -> Track:
         async with self._lock:
-            return self.queue.remove(index)
+            track = self.queue.remove(index)
+            if (
+                self.loop_mode is LoopMode.QUEUE
+                and self._queue_cycles_remaining is not None
+                and self._queue_loop_snapshot is not None
+            ):
+                snapshot = list(self._queue_loop_snapshot)
+                for position, snapshot_track in enumerate(snapshot):
+                    if snapshot_track is track:
+                        snapshot.pop(position)
+                        self._queue_loop_snapshot = tuple(snapshot)
+                        if self._queue_cycle_tracks_remaining is not None:
+                            self._queue_cycle_tracks_remaining = max(
+                                0, self._queue_cycle_tracks_remaining - 1
+                            )
+                        break
+            return track
 
     async def clear_queue(self) -> int:
         async with self._lock:
-            return self.queue.clear()
+            removed = self.queue.clear()
+            if (
+                self.loop_mode is LoopMode.QUEUE
+                and self._queue_cycles_remaining is not None
+            ):
+                self._disable_loop_locked()
+            return removed
 
     async def shuffle(self) -> int:
         async with self._lock:
@@ -744,6 +908,14 @@ class GuildPlayer:
 
     async def _watch_scrobble(self, session: PlaybackSession) -> None:
         try:
+            if (
+                not self.lastfm.can_scrobble
+                or await self.lastfm.get_linked_account(
+                    session.track.requester_id
+                )
+                is None
+            ):
+                return
             while not self._closed and not session.scrobbled:
                 if session.finished:
                     return
@@ -761,7 +933,7 @@ class GuildPlayer:
                     if session.scrobble_attempts >= 3:
                         logger.warning(
                             "Đã thử scrobble 3 lần nhưng thất bại: %s - %s",
-                            session.track.artist,
+                            self.lastfm.artist_for_scrobble(session.track),
                             session.track.title,
                         )
                         return
@@ -787,6 +959,7 @@ class GuildPlayer:
         ):
             return False
 
+        scrobble_artist = self.lastfm.artist_for_scrobble(session.track)
         async with session.scrobble_lock:
             if session.scrobbled:
                 return True
@@ -805,7 +978,7 @@ class GuildPlayer:
                 session.scrobble_rejected = True
                 logger.warning(
                     "Last.fm không ghi nhận scrobble cho '%s - %s': %s",
-                    session.track.artist,
+                    scrobble_artist,
                     session.track.title,
                     exc,
                 )
@@ -813,7 +986,7 @@ class GuildPlayer:
             except LastfmError as exc:
                 logger.warning(
                     "Scrobble thất bại cho '%s - %s': %s",
-                    session.track.artist,
+                    scrobble_artist,
                     session.track.title,
                     exc,
                 )
@@ -830,7 +1003,7 @@ class GuildPlayer:
                     logger.exception("Không cập nhật được trạng thái scrobble.")
             logger.info(
                 "Đã scrobble: %s - %s",
-                session.track.artist,
+                scrobble_artist,
                 session.track.title,
             )
             return True
@@ -1061,6 +1234,10 @@ class GuildPlayer:
                 if (
                     not session.scrobbled
                     and self.lastfm.can_scrobble
+                    and await self.lastfm.get_linked_account(
+                        session.track.requester_id
+                    )
+                    is not None
                     and should_scrobble(
                         session.track.duration,
                         session.played_seconds,

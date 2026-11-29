@@ -47,8 +47,8 @@ def now_playing_embed(
         description=f"**{track.artist_text}**",
         color=color,
     )
-    if _is_http(track.page_url):
-        embed.url = track.page_url
+    if _is_http(track.url):
+        embed.url = track.url
     if _is_http(track.thumbnail):
         embed.set_thumbnail(url=track.thumbnail)
 
@@ -64,7 +64,12 @@ def now_playing_embed(
         progress = f"`{format_duration(position)}` đã phát"
     embed.add_field(name="Tiến độ", value=progress, inline=False)
 
-    embed.add_field(name="Nguồn", value=track.platform, inline=True)
+    embed.add_field(name="Nguồn phát", value=track.platform, inline=True)
+    if track.metadata_platform:
+        metadata = track.metadata_platform
+        if _is_http(track.source_url):
+            metadata = f"[{metadata}]({track.source_url})"
+        embed.add_field(name="Metadata", value=metadata, inline=True)
     embed.add_field(
         name="Yêu cầu bởi", value=truncate(track.requester_name, 100), inline=True
     )

@@ -6,16 +6,20 @@ import logging
 import re
 import time
 from typing import Any
+from urllib.parse import urlencode
 
 import aiohttp
 
 from config import Config
 from .errors import LastfmError, ScrobbleRejected
 from .models import Track
+from .storage import Database
 
 logger = logging.getLogger(__name__)
 
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
+_USER_CACHE_TTL = 60
+_USER_CACHE_MAX_SIZE = 128
 
 
 def lastfm_signature(params: dict[str, str], secret: str) -> str:
@@ -124,34 +128,73 @@ def parse_scrobble_result(data: dict[str, Any]) -> tuple[int, int, int | None]:
 
 
 class LastfmClient:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, database: Database) -> None:
         self.config = config
+        self.database = database
         self._session: aiohttp.ClientSession | None = None
-        self._user_cache: tuple[float, dict[str, Any]] | None = None
+        self._user_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     @property
     def can_scrobble(self) -> bool:
-        return self.config.lastfm_can_scrobble
+        return self.config.lastfm_auth_configured
 
     @property
     def can_query(self) -> bool:
         return self.config.lastfm_can_query
 
-    @property
-    def username(self) -> str | None:
-        return self.config.lastfm_username
+    @staticmethod
+    def profile_url(username: str) -> str:
+        return f"https://www.last.fm/user/{username}"
 
-    @property
-    def profile_url(self) -> str | None:
-        if not self.username:
+    async def get_linked_account(
+        self, discord_user_id: int | None
+    ) -> dict[str, str] | None:
+        if discord_user_id is None:
             return None
-        return f"https://www.last.fm/user/{self.username}"
+        return await self.database.get_lastfm_account(discord_user_id)
+
+    async def begin_auth(self) -> tuple[str, str]:
+        data = await self._signed_get("auth.getToken", {})
+        token = data.get("token")
+        if not isinstance(token, str) or not token:
+            raise LastfmError("Last.fm không trả về mã xác thực.")
+        if self.config.lastfm_api_key is None:
+            raise LastfmError("Chưa cấu hình Last.fm API key.")
+        query = urlencode({"api_key": self.config.lastfm_api_key, "token": token})
+        url = f"https://www.last.fm/api/auth/?{query}"
+        return token, url
+
+    async def finish_auth(self, token: str) -> tuple[str, str]:
+        data = await self._signed_get("auth.getSession", {"token": token})
+        session = data.get("session")
+        if not isinstance(session, dict):
+            raise LastfmError("Last.fm không trả về session.")
+        username = session.get("name")
+        session_key = session.get("key")
+        if not isinstance(username, str) or not username:
+            raise LastfmError("Last.fm không trả về tên tài khoản.")
+        if not isinstance(session_key, str) or not session_key:
+            raise LastfmError("Last.fm không trả về session key.")
+        return username, session_key
 
     def _scrobble_fields(self, track: Track) -> tuple[str, str]:
-        artist = scrobble_artist(
-            track.artist, primary_only=self.config.lastfm_primary_artist
-        )
+        if (
+            track.platform.casefold() == "spotify"
+            or (track.metadata_platform or "").casefold() == "spotify"
+        ):
+            primary_artist = (track.primary_artist or "").strip()
+            artist = scrobble_artist(
+                primary_artist or track.artist,
+                primary_only=not primary_artist,
+            )
+        else:
+            artist = scrobble_artist(
+                track.artist, primary_only=self.config.lastfm_primary_artist
+            )
         return artist or track.artist, track.title
+
+    def artist_for_scrobble(self, track: Track) -> str:
+        return self._scrobble_fields(track)[0]
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -168,7 +211,7 @@ class LastfmClient:
         self._session = None
 
     async def _signed_post(self, method: str, payload: dict[str, str]) -> dict[str, Any]:
-        if not self.config.lastfm_api_key or not self.config.lastfm_api_secret:
+        if not self.config.lastfm_auth_configured:
             raise LastfmError("Chưa cấu hình Last.fm API key/secret.")
 
         params = {
@@ -204,18 +247,68 @@ class LastfmClient:
         except TimeoutError as exc:
             raise LastfmError("Last.fm phản hồi quá chậm.") from exc
 
+    async def _signed_get(
+        self, method: str, payload: dict[str, str]
+    ) -> dict[str, Any]:
+        if not self.config.lastfm_auth_configured:
+            raise LastfmError(
+                "Chưa cấu hình LASTFM_API_KEY và LASTFM_API_SECRET."
+            )
+
+        assert self.config.lastfm_api_key is not None
+        assert self.config.lastfm_api_secret is not None
+        params = {
+            "method": method,
+            "api_key": self.config.lastfm_api_key,
+            **payload,
+        }
+        params["api_sig"] = lastfm_signature(
+            params, self.config.lastfm_api_secret
+        )
+        params["format"] = "json"
+
+        session = await self._get_session()
+        try:
+            async with session.get(LASTFM_API_URL, params=params) as response:
+                text = await response.text()
+                if response.status >= 400:
+                    raise LastfmError(
+                        f"Last.fm HTTP {response.status}: {text[:180]}"
+                    )
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise LastfmError(
+                        "Last.fm trả về dữ liệu không hợp lệ."
+                    ) from exc
+                if isinstance(data, dict) and "error" in data:
+                    raise LastfmError(
+                        f"Last.fm: {data.get('message', 'lỗi không xác định')} "
+                        f"(mã {data.get('error')})"
+                    )
+                if not isinstance(data, dict):
+                    raise LastfmError("Last.fm trả về dữ liệu không hợp lệ.")
+                return data
+        except aiohttp.ClientError as exc:
+            raise LastfmError(f"Không kết nối được Last.fm: {exc}") from exc
+        except TimeoutError as exc:
+            raise LastfmError("Last.fm phản hồi quá chậm.") from exc
+
     async def now_playing(self, track: Track) -> None:
-        if not self.can_scrobble:
-            return
         if not track.title or not track.artist or track.is_live:
+            return
+        account = await self.get_linked_account(track.requester_id)
+        if account is None:
             return
 
         artist, title = self._scrobble_fields(track)
         payload = {
-            "sk": self.config.lastfm_session_key or "",
+            "sk": account["session_key"],
             "artist": artist,
             "track": title,
         }
+        if track.album and track.album.strip():
+            payload["album"] = track.album.strip()
         if track.duration and track.duration > 0:
             payload["duration"] = str(int(track.duration))
         await self._signed_post("track.updateNowPlaying", payload)
@@ -228,20 +321,23 @@ class LastfmClient:
         land on the profile.
         """
 
-        if not self.can_scrobble:
-            raise LastfmError("Chưa cấu hình Last.fm session key.")
         if not track.title or not track.artist:
             raise LastfmError("Bài hát thiếu tên hoặc nghệ sĩ.")
         if track.is_live:
             raise LastfmError("Không scrobble luồng live.")
+        account = await self.get_linked_account(track.requester_id)
+        if account is None:
+            raise LastfmError("Người yêu cầu chưa liên kết tài khoản Last.fm.")
 
         artist, title = self._scrobble_fields(track)
         payload = {
-            "sk": self.config.lastfm_session_key or "",
+            "sk": account["session_key"],
             "artist": artist,
             "track": title,
             "timestamp": str(int(timestamp)),
         }
+        if track.album and track.album.strip():
+            payload["album"] = track.album.strip()
         if track.duration and track.duration > 0:
             payload["duration"] = str(int(track.duration))
 
@@ -254,19 +350,20 @@ class LastfmClient:
             raise ScrobbleRejected(f"Last.fm bỏ qua scrobble{detail}")
         raise ScrobbleRejected("Last.fm không ghi nhận scrobble nào")
 
-    async def get_user_info(self) -> dict[str, Any]:
+    async def get_user_info(self, username: str) -> dict[str, Any]:
         if not self.can_query:
-            raise LastfmError("Chưa cấu hình Last.fm API key hoặc username.")
+            raise LastfmError("Chưa cấu hình Last.fm API key.")
 
         now = time.monotonic()
-        if self._user_cache and now - self._user_cache[0] < 60:
-            return self._user_cache[1]
-
         assert self.config.lastfm_api_key is not None
-        assert self.config.lastfm_username is not None
+        cache_key = username.casefold()
+        cached = self._user_cache.get(cache_key)
+        if cached and now - cached[0] < _USER_CACHE_TTL:
+            return cached[1]
+
         params = {
             "method": "user.getInfo",
-            "user": self.config.lastfm_username,
+            "user": username,
             "api_key": self.config.lastfm_api_key,
             "format": "json",
         }
@@ -294,5 +391,10 @@ class LastfmClient:
         if not isinstance(user, dict):
             raise LastfmError("Last.fm không trả về thông tin người dùng.")
 
-        self._user_cache = (now, user)
+        for key, (cached_at, _) in list(self._user_cache.items()):
+            if now - cached_at >= _USER_CACHE_TTL:
+                self._user_cache.pop(key, None)
+        if cache_key not in self._user_cache and len(self._user_cache) >= _USER_CACHE_MAX_SIZE:
+            self._user_cache.pop(next(iter(self._user_cache)))
+        self._user_cache[cache_key] = (now, user)
         return user

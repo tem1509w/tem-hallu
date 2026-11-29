@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import html
 import logging
+import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import discord
@@ -9,10 +13,11 @@ from discord.ext import commands
 
 from music.embeds import base_embed, queue_embed, success_embed
 from music.errors import UserError
-from music.models import Resolution
+from music.models import Resolution, Track
 from music.queue import LoopMode
+from music.spotify import SpotifyCatalogueTrack
 from music.utils import format_duration, format_number, parse_timestamp, truncate
-from .helpers import defer_interaction, require_guild, send_embed
+from .helpers import defer_interaction, require_guild, send_embed, send_layout_view
 
 if TYPE_CHECKING:
     from bot import MusicBot
@@ -87,11 +92,34 @@ class MusicCog(commands.Cog, name="Music"):
                 playlist=playlist,
             )
 
+        async with self._with_progress(ctx):
+            return await work()
+
+    @asynccontextmanager
+    async def _with_progress(
+        self, ctx: commands.Context
+    ) -> AsyncIterator[None]:
         if ctx.interaction:
             await defer_interaction(ctx)
-            return await work()
+            yield
+            return
         async with ctx.typing():
-            return await work()
+            yield
+
+    async def _current_track(self, ctx: commands.Context) -> Track:
+        player = await self._get_player(ctx)
+        if player.current is None:
+            raise UserError("Hiện không có bài hát nào đang phát.")
+        return player.current
+
+    async def _spotify_track_metadata(
+        self, track: Track
+    ) -> SpotifyCatalogueTrack:
+        return await self.bot.spotify.get_track_metadata(
+            track.page_url,
+            title=track.title,
+            artist=track.primary_artist or track.artist,
+        )
 
     def _check_247_conflict(
         self, player, channel: discord.VoiceChannel
@@ -125,16 +153,62 @@ class MusicCog(commands.Cog, name="Music"):
             notes.append(f"Bỏ qua {rejected} bài vì hàng đợi đầy.")
         embed.add_field(name="Playlist", value="\n".join(notes), inline=False)
 
+    def _metadata_layout(
+        self,
+        *,
+        title: str,
+        image_url: str | None,
+        details: str,
+        spotify_url: str | None,
+    ) -> discord.ui.LayoutView:
+        if spotify_url and spotify_url.startswith(("http://", "https://")):
+            details = f"{details}\n\n[Mở trên Spotify]({spotify_url})"
+
+        heading = discord.ui.TextDisplay(f"## {title}")
+        body = discord.ui.TextDisplay(details)
+        view = discord.ui.LayoutView(timeout=None)
+        if image_url:
+            container = discord.ui.Container(
+                heading,
+                discord.ui.MediaGallery(
+                    discord.MediaGalleryItem(media=image_url, description=title)
+                ),
+                body,
+                accent_color=self.config.embed_color,
+            )
+        else:
+            container = discord.ui.Container(
+                heading,
+                body,
+                accent_color=self.config.embed_color,
+            )
+        view.add_item(container)
+        return view
+
+    @staticmethod
+    def _clean_artist_biography(value: str | None) -> str:
+        biography = value or ""
+        for _ in range(3):
+            decoded = html.unescape(biography)
+            if decoded == biography:
+                break
+            biography = decoded
+        biography = re.sub(
+            r"<br\s*/?>|</p\s*>", " ", biography, flags=re.IGNORECASE
+        )
+        biography = re.sub(r"<[^>]*>", "", biography)
+        return " ".join(biography.split())
+
     # ------------------------------------------------------------------
     # Playback
     # ------------------------------------------------------------------
     @commands.hybrid_command(
         name="play",
         aliases=["p"],
-        description="Phát nhạc từ YouTube, SoundCloud, Spotify, Bandcamp...",
+        description="Phát audio; Spotify dùng metadata rồi ghép nguồn phát.",
     )
     @app_commands.describe(
-        query="Tên bài hát hoặc link (YouTube, SoundCloud, Spotify, Bandcamp...)"
+        query="Tên/link bài hát; thêm **yt hoặc **sp để chọn nguồn tìm"
     )
     async def play(self, ctx: commands.Context, *, query: str) -> None:
         player, channel = await self._get_voice_player(ctx)
@@ -171,9 +245,14 @@ class MusicCog(commands.Cog, name="Music"):
             description=f"**{truncate(track.title, 150)}**\n{track.artist_text}",
             color=self.config.embed_color,
         )
-        if track.page_url.startswith(("http://", "https://")):
-            embed.url = track.page_url
-        embed.add_field(name="Nguồn", value=track.platform, inline=True)
+        if track.url.startswith(("http://", "https://")):
+            embed.url = track.url
+        embed.add_field(name="Nguồn phát", value=track.platform, inline=True)
+        if track.metadata_platform:
+            metadata = track.metadata_platform
+            if track.source_url and track.source_url.startswith(("http://", "https://")):
+                metadata = f"[{metadata}]({track.source_url})"
+            embed.add_field(name="Metadata", value=metadata, inline=True)
         embed.add_field(name="Thời lượng", value=track.duration_text, inline=True)
         embed.add_field(
             name="Vị trí",
@@ -308,6 +387,104 @@ class MusicCog(commands.Cog, name="Music"):
             raise UserError("Hiện không có bài hát nào đang phát.")
         await send_embed(ctx, embed)
 
+    @commands.hybrid_command(
+        name="album",
+        description="Xem thông tin album/EP của bài đang phát.",
+    )
+    async def album(self, ctx: commands.Context) -> None:
+        track = await self._current_track(ctx)
+        async with self._with_progress(ctx):
+            spotify_track = await self._spotify_track_metadata(track)
+            if spotify_track.album is None:
+                raise UserError("Track này không có thông tin album trên Spotify.")
+            album = await self.bot.spotify.get_album_info(spotify_track.album.id)
+            if album.album_type.casefold() == "single":
+                raise UserError(
+                    "Track này được phát hành dạng single, không thuộc album/EP."
+                )
+
+        artists = ", ".join(item.name for item in album.artists) or "Không rõ"
+        image_url = next(
+            (
+                image.url
+                for image in reversed(album.images)
+                if image.url.startswith("https://")
+            ),
+            None,
+        )
+        release_type = truncate(album.album_type.replace("_", " ").title(), 80)
+        release_date = (
+            album.release_date.strftime("%Y-%m-%d")
+            if album.release_date
+            else "Không rõ"
+        )
+        track_count = format_number(album.total_tracks or len(album.tracks))
+        details = (
+            f"**Nghệ sĩ:** {truncate(artists, 500)}\n"
+            f"**Phát hành:** {release_type} · {release_date}\n"
+            f"**Số track:** {track_count}"
+        )
+        if album.label:
+            details += f"\n**Hãng đĩa:** {truncate(album.label, 150)}"
+        view = self._metadata_layout(
+            title=truncate(f"💿 {album.name}", 250),
+            image_url=image_url,
+            details=details,
+            spotify_url=album.share_url,
+        )
+        await send_layout_view(ctx, view)
+
+    @commands.hybrid_command(
+        name="artist",
+        description="Xem thông tin nghệ sĩ chính của bài đang phát.",
+    )
+    async def artist(self, ctx: commands.Context) -> None:
+        track = await self._current_track(ctx)
+        async with self._with_progress(ctx):
+            spotify_track = await self._spotify_track_metadata(track)
+            if not spotify_track.artists:
+                raise UserError("Track này không có thông tin nghệ sĩ trên Spotify.")
+            artist = await self.bot.spotify.get_artist_info(
+                spotify_track.artists[0].id
+            )
+
+        image_url = next(
+            (
+                image.url
+                for image in reversed(artist.images)
+                if image.url.startswith("https://")
+            ),
+            None,
+        )
+        details = [
+            f"**Người nghe hàng tháng:** {format_number(artist.monthly_listeners)}"
+            if artist.monthly_listeners is not None
+            else None,
+            f"**Người theo dõi:** {format_number(artist.followers)}"
+            if artist.followers is not None
+            else None,
+            f"**Xếp hạng Spotify:** {format_number(artist.world_rank)}"
+            if artist.world_rank is not None
+            else None,
+        ]
+        biography = self._clean_artist_biography(artist.biography)
+        details.extend(
+            [
+                "",
+                "**Tiểu sử**",
+                truncate(biography, 1800)
+                if biography
+                else "Spotify không cung cấp tiểu sử cho nghệ sĩ này.",
+            ]
+        )
+        view = self._metadata_layout(
+            title=truncate(f"🎤 {artist.name}", 250),
+            image_url=image_url,
+            details="\n".join(value for value in details if value is not None),
+            spotify_url=artist.share_url,
+        )
+        await send_layout_view(ctx, view)
+
     # ------------------------------------------------------------------
     # Queue / controls
     # ------------------------------------------------------------------
@@ -323,7 +500,7 @@ class MusicCog(commands.Cog, name="Music"):
             upcoming=player.queue.snapshot(),
             page=page,
             page_size=self.config.queue_page_size,
-            loop_label=player.loop_mode.label,
+            loop_label=player.loop_label,
             volume=player.volume,
         )
         await send_embed(ctx, embed)
@@ -331,7 +508,10 @@ class MusicCog(commands.Cog, name="Music"):
     @commands.hybrid_command(
         name="loop", description="Xem hoặc đổi chế độ lặp."
     )
-    @app_commands.describe(mode="off = tắt, track = lặp một bài, queue = lặp hàng đợi")
+    @app_commands.describe(
+        mode="off = tắt, track = lặp một bài, queue = lặp hàng đợi",
+        count="Tổng lượt phát/vòng queue, gồm lượt đầu; bỏ trống để lặp vô hạn",
+    )
     @app_commands.choices(
         mode=[
             app_commands.Choice(name="Tắt", value="off"),
@@ -340,27 +520,41 @@ class MusicCog(commands.Cog, name="Music"):
         ]
     )
     async def loop(
-        self, ctx: commands.Context, mode: str | None = None
+        self,
+        ctx: commands.Context,
+        mode: str | None = None,
+        count: int | None = None,
     ) -> None:
         player = await self._get_player(ctx)
         if mode is None:
+            if count is not None:
+                raise UserError("Hãy chọn track hoặc queue khi nhập số lượt.")
             await send_embed(
                 ctx,
                 success_embed(
-                    f"Loop hiện tại: **{player.loop_mode.label}**.",
+                    f"Loop hiện tại: **{player.loop_label}**.",
                     self.config.embed_color,
                 ),
             )
             return
+        if mode.strip().lower() == "off" and count is not None:
+            raise UserError("Không nhập số lượt khi tắt loop.")
         player = await self._control_player(ctx)
         loop_mode = LoopMode.parse(mode)
-        await player.set_loop(loop_mode)
+        await player.set_loop(loop_mode, count)
+        if loop_mode is LoopMode.OFF:
+            text = "Đã tắt loop."
+        elif count is None:
+            text = f"Đã bật loop vô hạn: **{loop_mode.label}**."
+        else:
+            unit = "lượt phát" if loop_mode is LoopMode.TRACK else "vòng queue"
+            text = (
+                f"Đã đặt loop **{loop_mode.label}** tổng cộng "
+                f"**{count} {unit}**, tính cả lượt đầu."
+            )
         await send_embed(
             ctx,
-            success_embed(
-                f"Đã đặt loop: **{loop_mode.label}**.",
-                self.config.embed_color,
-            ),
+            success_embed(text, self.config.embed_color),
         )
 
     @commands.hybrid_command(name="shuffle", description="Xáo trộn hàng đợi.")
@@ -616,64 +810,97 @@ class MusicCog(commands.Cog, name="Music"):
             description=(
                 "Bot hỗ trợ **YouTube, YouTube Music, SoundCloud, Bandcamp, "
                 "Vimeo, Twitch, Mixcloud, link audio trực tiếp** và **Spotify** "
-                "(metadata + ghép nguồn phát). Slash command dùng `/`, prefix "
-                f"dùng `{prefix}`."
+                "(metadata + ghép nguồn phát). Tìm kiếm so độ khớp ký tự, ưu tiên "
+                "Spotify khi ngang nhau; chỉ chọn YouTube nếu khớp hơn. Thêm "
+                "`**yt` hoặc `**sp` cuối truy vấn để ép nguồn. "
+                "Dùng slash command `/` hoặc "
+                f"prefix `{prefix}`."
             ),
             color=self.config.embed_color,
         )
         embed.add_field(
             name="Phát nhạc",
             value=(
-                f"`{prefix}play <tên hoặc link>` (alias: `{prefix}p`)\n"
-                f"`{prefix}playlist <link>` (alias: `{prefix}pl`) — playlist, album "
-                "hoặc artist Spotify"
+                f"`{prefix}play <tên hoặc link>` (alias `{prefix}p`) — phát bài; "
+                "mặc định ưu tiên kết quả khớp nhất giữa Spotify/YouTube; thêm "
+                "`**yt` hoặc `**sp` cuối tên để ép nguồn tìm. Spotify cung cấp "
+                "metadata, audio ghép từ YouTube.\n"
+                f"`{prefix}playlist <link>` (alias `{prefix}pl`) — thêm playlist/"
+                "album; link artist Spotify thêm các bài phổ biến."
             ),
             inline=False,
         )
         embed.add_field(
-            name="Điều khiển",
+            name="Phát và điều khiển",
             value=(
-                f"`{prefix}pause` `{prefix}resume` "
-                f"`{prefix}skip` (alias: `{prefix}next`) `{prefix}stop`\n"
-                f"`{prefix}nowplaying` (alias: `{prefix}np`)\n"
-                f"`{prefix}seek <giây|phút:giây>` "
-                f"`{prefix}volume [0-200]` "
-                f"`{prefix}loop [off|track|queue]` `{prefix}shuffle`"
+                f"`{prefix}pause` / `{prefix}resume` — tạm dừng / tiếp tục.\n"
+                f"`{prefix}skip` (alias `{prefix}next`) — bỏ bài; "
+                f"`{prefix}stop` — dừng và xóa queue.\n"
+                f"`{prefix}nowplaying` (alias `{prefix}np`) — bài và tiến độ.\n"
+                f"`{prefix}seek <giây|phút:giây>` — tua bài; "
+                f"`{prefix}volume [0-200]` — xem/đổi âm lượng."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Thông tin bài hát",
+            value=(
+                f"`{prefix}album` — xem album/EP của bài đang phát "
+                "(nếu Spotify có dữ liệu).\n"
+                f"`{prefix}artist` — xem thông tin nghệ sĩ chính của bài đang phát."
             ),
             inline=False,
         )
         embed.add_field(
             name="Hàng đợi",
             value=(
-                f"`{prefix}queue [trang]` (alias: `{prefix}q`)\n"
-                f"`{prefix}remove <vị trí>` `{prefix}clear`"
+                f"`{prefix}queue [trang]` (alias `{prefix}q`) — xem queue theo trang.\n"
+                f"`{prefix}remove <vị trí>` — xóa một bài đang chờ.\n"
+                f"`{prefix}clear` — xóa toàn bộ bài đang chờ; "
+                f"`{prefix}shuffle` — xáo trộn queue."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Lặp bài / queue",
+            value=(
+                f"`{prefix}loop` — xem chế độ hiện tại; "
+                f"`{prefix}loop off` — tắt.\n"
+                f"`{prefix}loop track [N]` — lặp bài; "
+                f"`{prefix}loop queue [N]` — lặp cả queue.\n"
+                "N tính cả lượt/vòng đầu tiên. Bỏ N để lặp vô hạn."
             ),
             inline=False,
         )
         embed.add_field(
             name="Voice & 24/7",
             value=(
-                f"`{prefix}join` `{prefix}leave`\n"
-                f"`{prefix}247 [on|off|status]` "
-                f"(alias: `{prefix}stay`) — bật/tắt/xem trạng thái 24/7"
+                f"`{prefix}join` — gọi bot vào voice của bạn; "
+                f"`{prefix}leave` — rời voice.\n"
+                f"`{prefix}247 [on|off|status]` (alias `{prefix}stay`) — bật, "
+                "tắt hoặc xem trạng thái tự kết nối lại.\n"
+                "Cần quyền Manage Server để bật/tắt 24/7."
             ),
             inline=False,
         )
         embed.add_field(
-            name="Last.fm",
+            name="Last.fm & thống kê",
             value=(
-                f"`{prefix}lastfm` (alias: `{prefix}fm`) — Last.fm và scrobble\n"
-                f"`{prefix}stats` — thống kê lượt phát\n"
-                f"`{prefix}history` — lịch sử phát gần đây\n"
-                "Bot tự scrobble khi bài đủ ngưỡng nghe (1/2 bài, tối đa 4 phút)."
+                f"`{prefix}lastfm link` — liên kết Last.fm cá nhân; cấp quyền rồi "
+                f"`{prefix}lastfm finish` để hoàn tất.\n"
+                f"`{prefix}lastfm unlink` — gỡ liên kết; "
+                f"`{prefix}lastfm` (alias `{prefix}fm`) — xem profile và scrobble.\n"
+                f"`{prefix}stats` — thống kê cá nhân và tổng server; "
+                f"`{prefix}history` — lịch sử riêng của bạn.\n"
+                "Scrobble chỉ vào tài khoản đã liên kết của người yêu cầu bài."
             ),
             inline=False,
         )
         embed.add_field(
-            name="Trợ giúp",
+            name="Cách dùng lệnh",
             value=(
-                f"`{prefix}help` — xem danh sách lệnh này. "
-                "Các lệnh slash `/...` cũng dùng được."
+                f"`{prefix}help` — mở hướng dẫn này. Các lệnh trên cũng có bản "
+                "slash tương ứng; tham số `<>` là bắt buộc, `[]` là tùy chọn."
             ),
             inline=False,
         )
@@ -681,7 +908,8 @@ class MusicCog(commands.Cog, name="Music"):
             name="Lưu ý",
             value=(
                 "• Spotify không cho bot stream trực tiếp; bot đọc metadata rồi "
-                "ghép sang nguồn phát tương ứng.\n"
+                "ghép sang nguồn phát tương ứng. Tìm kiếm catalog công khai không "
+                "dùng Spotify Web API và có thể bị ảnh hưởng nếu Spotify đổi endpoint.\n"
                 "• 24/7 lưu kênh voice, không lưu hàng đợi sau restart.\n"
                 "• Cần quyền Manage Server để bật/tắt 24/7."
             ),

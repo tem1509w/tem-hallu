@@ -42,16 +42,18 @@ def log_dependency_warnings(config: Config) -> None:
                 "Cài package hoặc đặt YTDLP_PATH.",
                 config.ytdlp_path,
             )
-    if not config.lastfm_can_scrobble:
+    if not config.lastfm_auth_configured:
         logger.warning(
-            "Last.fm scrobbling chưa bật. Điền đủ LASTFM_API_KEY, "
-            "LASTFM_API_SECRET, LASTFM_SESSION_KEY, LASTFM_USERNAME."
+            "Last.fm linking/scrobbling chưa sẵn sàng. Cần LASTFM_API_KEY và "
+            "LASTFM_API_SECRET; từng người dùng liên kết tài khoản trong bot."
         )
     if config.spotify_configured:
-        logger.info("Spotify: dùng Web API (đã có CLIENT_ID/SECRET).")
+        logger.info(
+            "Spotify: tìm kiếm dùng catalog công khai; link Spotify dùng Web API."
+        )
     else:
         logger.info(
-            "Spotify: dùng chế độ công khai, không cần API key (đọc trang nhúng)."
+            "Spotify: tìm kiếm catalog công khai và đọc link nhúng; không cần Web API key."
         )
 
 

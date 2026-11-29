@@ -105,8 +105,6 @@ class Config:
     reconnect_max_delay_seconds: int
     lastfm_api_key: str | None
     lastfm_api_secret: str | None
-    lastfm_session_key: str | None
-    lastfm_username: str | None
     lastfm_primary_artist: bool
     spotify_client_id: str | None
     spotify_client_secret: str | None
@@ -170,8 +168,6 @@ class Config:
             ),
             lastfm_api_key=_env("LASTFM_API_KEY"),
             lastfm_api_secret=_env("LASTFM_API_SECRET"),
-            lastfm_session_key=_env("LASTFM_SESSION_KEY"),
-            lastfm_username=_env("LASTFM_USERNAME"),
             lastfm_primary_artist=_env_bool("LASTFM_PRIMARY_ARTIST", False),
             spotify_client_id=_env("SPOTIFY_CLIENT_ID"),
             spotify_client_secret=_env("SPOTIFY_CLIENT_SECRET"),
@@ -179,17 +175,12 @@ class Config:
         )
 
     @property
-    def lastfm_can_scrobble(self) -> bool:
-        return bool(
-            self.lastfm_api_key
-            and self.lastfm_api_secret
-            and self.lastfm_session_key
-            and self.lastfm_username
-        )
+    def lastfm_auth_configured(self) -> bool:
+        return bool(self.lastfm_api_key and self.lastfm_api_secret)
 
     @property
     def lastfm_can_query(self) -> bool:
-        return bool(self.lastfm_api_key and self.lastfm_username)
+        return bool(self.lastfm_api_key)
 
     @property
     def spotify_configured(self) -> bool:

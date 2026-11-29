@@ -1,4 +1,6 @@
-discord.py[voice]>=2.4,<3.0
+discord.py[voice]>=2.6,<3.0
+davey>=0.1.7,<0.2
 yt-dlp>=2025.1.26
 aiohttp>=3.9,<4.0
 python-dotenv>=1.0,<2.0
+spotifyscraper>=3.9,<4.0

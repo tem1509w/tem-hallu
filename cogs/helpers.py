@@ -13,9 +13,11 @@ def require_guild(ctx: commands.Context) -> discord.Guild:
     return ctx.guild
 
 
-async def defer_interaction(ctx: commands.Context) -> None:
+async def defer_interaction(
+    ctx: commands.Context, *, ephemeral: bool = False
+) -> None:
     if ctx.interaction and not ctx.interaction.response.is_done():
-        await ctx.interaction.response.defer()
+        await ctx.interaction.response.defer(ephemeral=ephemeral)
 
 
 async def send_embed(
@@ -33,6 +35,23 @@ async def send_embed(
             )
         return
     await ctx.send(embed=embed)
+
+
+async def send_layout_view(
+    ctx: commands.Context,
+    view: discord.ui.LayoutView,
+    *,
+    ephemeral: bool = False,
+) -> None:
+    if ctx.interaction:
+        if ctx.interaction.response.is_done():
+            await ctx.interaction.followup.send(view=view, ephemeral=ephemeral)
+        else:
+            await ctx.interaction.response.send_message(
+                view=view, ephemeral=ephemeral
+            )
+        return
+    await ctx.send(view=view)
 
 
 async def send_error(ctx: commands.Context, message: str) -> None:

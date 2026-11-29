@@ -1,23 +1,31 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import importlib.util
 import ipaddress
 import json
 import logging
+import re
 import shutil
 import socket
 import sys
+import unicodedata
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from config import Config
 from .errors import ResolverError
 from .models import Resolution, Track, platform_label
-from .spotify import SpotifyClient, parse_spotify_url
+from .spotify import SpotifyClient, SpotifyTrack, parse_spotify_url
 from .utils import truncate
 
 logger = logging.getLogger(__name__)
+
+_SEARCH_SOURCE_SUFFIX = re.compile(r"\s+\*\*(yt|sp)$", re.IGNORECASE)
+_SEARCH_RESULT_LIMIT = 5
+_MIN_SEARCH_MATCH_SCORE = 0.45
+
 
 class MusicResolver:
     def __init__(self, config: Config, spotify: SpotifyClient) -> None:
@@ -51,10 +59,25 @@ class MusicResolver:
                 requester_name=requester_name,
                 playlist=playlist,
             )
+        if query.casefold().startswith("spotify:"):
+            raise ResolverError("URI Spotify không hợp lệ.")
 
-        is_url = query.startswith(("http://", "https://"))
+        search_source: str | None = None
+        suffix_match = _SEARCH_SOURCE_SUFFIX.search(query)
+        if suffix_match is not None:
+            search_source = suffix_match.group(1).lower()
+            query = query[: suffix_match.start()].strip()
+            if not query:
+                raise ResolverError("Bạn cần nhập tên bài hát trước **yt hoặc **sp.")
+            if playlist:
+                raise ResolverError("Tùy chọn **yt/**sp chỉ dùng khi tìm một bài hát.")
+
+        is_url = urlparse(query).scheme.casefold() in {"http", "https"}
         if is_url:
             await self._assert_public_url(query)
+            host = (urlparse(query).hostname or "").lower()
+            if host == "spotify.com" or host.endswith(".spotify.com"):
+                raise ResolverError("Link Spotify không hợp lệ.")
             if not playlist and self._looks_like_playlist_url(query):
                 raise ResolverError(
                     "Đây có vẻ là link playlist/album. Hãy dùng /playlist để "
@@ -67,24 +90,309 @@ class MusicResolver:
                 "Spotify...)."
             )
 
-        if is_url:
-            target = query
-        else:
-            target = f"ytsearch1:{query}"
+        if not is_url:
+            if search_source == "yt":
+                return await self._youtube_search_resolution(
+                    query, requester_id=requester_id, requester_name=requester_name
+                )
+
+            if search_source == "sp":
+                spotify_tracks = await self.spotify.search_tracks(
+                    query, limit=_SEARCH_RESULT_LIMIT
+                )
+                relevant_spotify_tracks = [
+                    track
+                    for track in spotify_tracks
+                    if self._track_search_score(
+                        query, track.title, track.artists
+                    )
+                    >= _MIN_SEARCH_MATCH_SCORE
+                ]
+                if not relevant_spotify_tracks:
+                    raise ResolverError("Không tìm thấy bài hát phù hợp trên Spotify.")
+                best_spotify = max(
+                    relevant_spotify_tracks,
+                    key=lambda track: self._track_search_score(
+                        query, track.title, track.artists
+                    ),
+                )
+                return await self._match_spotify_tracks(
+                    [best_spotify],
+                    title=best_spotify.title,
+                    requester_id=requester_id,
+                    requester_name=requester_name,
+                )
+
+            return await self._search_both_sources(
+                query, requester_id=requester_id, requester_name=requester_name
+            )
 
         payload = await self._dump_info(
-            target,
+            query,
             playlist=playlist,
-            no_playlist=is_url and not playlist,
-            flat_playlist=playlist and is_url and self._looks_like_playlist_url(query),
+            no_playlist=not playlist,
+            flat_playlist=playlist and self._looks_like_playlist_url(query),
         )
         return self._parse_payload(
             payload,
             requester_id=requester_id,
             requester_name=requester_name,
             playlist=playlist,
-            is_search=not is_url,
+            is_search=False,
         )
+
+    async def _search_both_sources(
+        self,
+        query: str,
+        *,
+        requester_id: int | None,
+        requester_name: str,
+    ) -> Resolution:
+        async def search_spotify() -> tuple[list[SpotifyTrack], ResolverError | None]:
+            try:
+                return await self.spotify.search_tracks(
+                    query, limit=_SEARCH_RESULT_LIMIT
+                ), None
+            except ResolverError as exc:
+                logger.warning(
+                    "Spotify search lỗi cho '%s': %s", query, exc
+                )
+                return [], exc
+
+        async def search_youtube() -> tuple[list[Track], ResolverError | None]:
+            try:
+                return await self._search_youtube_tracks(
+                    query,
+                    requester_id=requester_id,
+                    requester_name=requester_name,
+                ), None
+            except ResolverError as exc:
+                logger.warning("YouTube search lỗi cho '%s': %s", query, exc)
+                return [], exc
+
+        (spotify_tracks, spotify_error), (youtube_tracks, youtube_error) = (
+            await asyncio.gather(search_spotify(), search_youtube())
+        )
+
+        best_youtube = self._best_search_track(query, youtube_tracks)
+        ranked_spotify = sorted(
+            spotify_tracks,
+            key=lambda track: self._track_search_score(
+                query, track.title, track.artists
+            ),
+            reverse=True,
+        )
+        best_spotify = ranked_spotify[0] if ranked_spotify else None
+        if (
+            best_spotify is not None
+            and self._track_search_score(
+                query, best_spotify.title, best_spotify.artists
+            )
+            < _MIN_SEARCH_MATCH_SCORE
+        ):
+            best_spotify = None
+
+        if best_spotify is None:
+            if best_youtube is not None:
+                return Resolution(
+                    tracks=[best_youtube], title=best_youtube.title, requested=1
+                )
+            if youtube_error is not None:
+                raise youtube_error
+            if spotify_error is not None:
+                raise spotify_error
+            raise ResolverError("Không tìm thấy bài hát phù hợp.")
+
+        spotify_score = self._track_search_score(
+            query, best_spotify.title, best_spotify.artists
+        )
+        youtube_score = (
+            self._track_search_score(
+                query, best_youtube.title, best_youtube.artist
+            )
+            if best_youtube is not None
+            else 0.0
+        )
+        if best_youtube is not None and youtube_score > spotify_score:
+            return Resolution(
+                tracks=[best_youtube], title=best_youtube.title, requested=1
+            )
+
+        matched_audio = self._best_spotify_audio_match(best_spotify, youtube_tracks)
+        if matched_audio is None:
+            try:
+                targeted_tracks = await self._search_youtube_tracks(
+                    f"{best_spotify.artists} - {best_spotify.title}",
+                    requester_id=requester_id,
+                    requester_name=requester_name,
+                )
+            except ResolverError as exc:
+                logger.warning(
+                    "Không tìm được audio YouTube cho Spotify '%s': %s",
+                    best_spotify.title,
+                    exc,
+                )
+            else:
+                matched_audio = self._best_spotify_audio_match(
+                    best_spotify, targeted_tracks
+                )
+        if matched_audio is not None:
+            self._apply_spotify_metadata(matched_audio, best_spotify)
+            return Resolution(
+                tracks=[matched_audio], title=best_spotify.title, requested=1
+            )
+
+        if youtube_error is not None:
+            raise youtube_error
+        raise ResolverError(
+            "Kết quả Spotify khớp truy vấn hơn nhưng không tìm được audio YouTube "
+            "tương ứng. Thử thêm `**yt` nếu muốn tìm YouTube trực tiếp."
+        )
+
+    async def _youtube_search_resolution(
+        self,
+        query: str,
+        *,
+        requester_id: int | None,
+        requester_name: str,
+    ) -> Resolution:
+        tracks = await self._search_youtube_tracks(
+            query, requester_id=requester_id, requester_name=requester_name
+        )
+        best_track = self._best_search_track(query, tracks)
+        if best_track is None:
+            raise ResolverError("Không tìm thấy bài hát phù hợp trên YouTube.")
+        return Resolution(tracks=[best_track], title=best_track.title, requested=1)
+
+    async def _search_youtube_tracks(
+        self,
+        query: str,
+        *,
+        requester_id: int | None,
+        requester_name: str,
+    ) -> list[Track]:
+        payload = await self._dump_info(
+            f"ytsearch{_SEARCH_RESULT_LIMIT}:{query}",
+            playlist=False,
+            no_playlist=False,
+            flat_playlist=False,
+        )
+        entries = payload.get("entries")
+        candidates = entries if isinstance(entries, list) else [payload]
+        tracks: list[Track] = []
+        for entry in candidates:
+            if not isinstance(entry, dict):
+                continue
+            track = self._track_from_info(
+                entry,
+                requester_id=requester_id,
+                requester_name=requester_name,
+            )
+            if track is not None:
+                tracks.append(track)
+        return tracks
+
+    @classmethod
+    def _best_search_track(cls, query: str, tracks: list[Track]) -> Track | None:
+        if not tracks:
+            return None
+        best_track = max(
+            tracks,
+            key=lambda track: cls._track_search_score(
+                query, track.title, track.artist
+            ),
+        )
+        if (
+            cls._track_search_score(query, best_track.title, best_track.artist)
+            < _MIN_SEARCH_MATCH_SCORE
+        ):
+            return None
+        return best_track
+
+    @staticmethod
+    def _normalize_search_text(value: str) -> str:
+        normalized = unicodedata.normalize("NFKD", value.casefold())
+        without_marks = "".join(
+            char for char in normalized if not unicodedata.combining(char)
+        )
+        return re.sub(r"[\W_]+", " ", without_marks, flags=re.UNICODE).strip()
+
+    @classmethod
+    def _search_match_score(cls, query: str, candidate: str) -> float:
+        normalized_query = cls._normalize_search_text(query)
+        normalized_candidate = cls._normalize_search_text(candidate)
+        if not normalized_query or not normalized_candidate:
+            return 0.0
+        if f" {normalized_query} " in f" {normalized_candidate} ":
+            return 1.0
+        phrase_similarity = difflib.SequenceMatcher(
+            None, normalized_query, normalized_candidate
+        ).ratio()
+        return phrase_similarity
+
+    @classmethod
+    def _track_search_score(cls, query: str, title: str, artist: str) -> float:
+        return max(
+            cls._search_match_score(query, title),
+            cls._search_match_score(query, f"{artist} {title}"),
+            cls._search_match_score(query, f"{title} {artist}"),
+        )
+
+    @classmethod
+    def _spotify_audio_match_score(
+        cls, spotify_track: SpotifyTrack, youtube_track: Track
+    ) -> float | None:
+        title_score = cls._search_match_score(
+            spotify_track.title, youtube_track.title
+        )
+
+        primary_artist = (
+            spotify_track.primary_artist
+            or spotify_track.artists.split(",", maxsplit=1)[0].strip()
+        )
+        artist_score = cls._artist_match_score(primary_artist, youtube_track.artist)
+        duration_score = 0.0
+        if spotify_track.duration and youtube_track.duration:
+            duration_delta = abs(spotify_track.duration - youtube_track.duration)
+            duration_score = max(
+                0.0, 1.0 - duration_delta / max(20, spotify_track.duration * 0.15)
+            )
+
+        if title_score < 0.72 or artist_score < 0.72:
+            return None
+        return 0.72 * title_score + 0.18 * artist_score + 0.10 * duration_score
+
+    @classmethod
+    def _artist_match_score(cls, expected: str, candidate: str) -> float:
+        expected_tokens = set(cls._normalize_search_text(expected).split())
+        candidate_tokens = set(cls._normalize_search_text(candidate).split())
+        if not expected_tokens or not candidate_tokens:
+            return 0.0
+        overlap = len(expected_tokens & candidate_tokens)
+        recall = overlap / len(expected_tokens)
+        precision = overlap / len(candidate_tokens)
+        if recall + precision == 0:
+            return 0.0
+        token_f1 = 2 * recall * precision / (recall + precision)
+        phrase_similarity = difflib.SequenceMatcher(
+            None,
+            cls._normalize_search_text(expected),
+            cls._normalize_search_text(candidate),
+        ).ratio()
+        return max(token_f1, phrase_similarity)
+
+    @classmethod
+    def _best_spotify_audio_match(
+        cls, spotify_track: SpotifyTrack, candidates: list[Track]
+    ) -> Track | None:
+        scored = [
+            (cls._spotify_audio_match_score(spotify_track, track), track)
+            for track in candidates
+        ]
+        matches = [(score, track) for score, track in scored if score is not None]
+        if not matches:
+            return None
+        return max(matches, key=lambda match: match[0])[1]
 
     async def extract_stream_url(self, track: Track) -> str:
         args = self._base_args()
@@ -130,43 +438,47 @@ class MusicResolver:
         if not collection.tracks:
             raise ResolverError("Không tìm thấy bài hát nào trong nội dung Spotify.")
 
+        return await self._match_spotify_tracks(
+            collection.tracks,
+            title=collection.title,
+            truncated=collection.truncated,
+            requester_id=requester_id,
+            requester_name=requester_name,
+        )
+
+    async def _match_spotify_tracks(
+        self,
+        spotify_tracks: list[SpotifyTrack],
+        *,
+        title: str | None,
+        requester_id: int | None,
+        requester_name: str,
+        truncated: bool = False,
+    ) -> Resolution:
         semaphore = asyncio.Semaphore(4)
 
-        async def match_one(spotify_track) -> Track | None:
+        async def match_one(spotify_track: SpotifyTrack) -> Track | None:
             query = f"{spotify_track.artists} - {spotify_track.title}"
             async with semaphore:
                 try:
-                    payload = await self._dump_info(
-                        f"ytsearch1:{query}",
-                        playlist=False,
-                        no_playlist=False,
-                        flat_playlist=False,
-                        timeout=self.config.ytdlp_timeout_seconds,
+                    candidates = await self._search_youtube_tracks(
+                        query,
+                        requester_id=requester_id,
+                        requester_name=requester_name,
                     )
                 except ResolverError as exc:
                     logger.warning("Không ghép được Spotify '%s': %s", query, exc)
                     return None
 
-            info = self._first_video(payload)
-            if info is None:
-                return None
-            track = self._track_from_info(
-                info, requester_id=requester_id, requester_name=requester_name
-            )
+            track = self._best_spotify_audio_match(spotify_track, candidates)
             if track is None:
                 return None
 
-            track.title = spotify_track.title
-            track.artist = spotify_track.artists
-            track.duration = spotify_track.duration
-            track.platform = "Spotify"
-            track.source_url = spotify_track.url
-            track.thumbnail = spotify_track.thumbnail or track.thumbnail
-            track.is_live = False
+            self._apply_spotify_metadata(track, spotify_track)
             return track
 
         results = await asyncio.gather(
-            *(match_one(item) for item in collection.tracks),
+            *(match_one(item) for item in spotify_tracks),
             return_exceptions=True,
         )
         tracks: list[Track] = []
@@ -185,11 +497,23 @@ class MusicResolver:
             )
         return Resolution(
             tracks=tracks,
-            title=collection.title,
-            truncated=collection.truncated,
+            title=title,
+            truncated=truncated,
             failed=failed,
-            requested=len(collection.tracks),
+            requested=len(spotify_tracks),
         )
+
+    @staticmethod
+    def _apply_spotify_metadata(track: Track, spotify_track: SpotifyTrack) -> None:
+        track.title = spotify_track.title
+        track.artist = spotify_track.artists
+        track.duration = spotify_track.duration
+        track.source_url = spotify_track.url
+        track.thumbnail = spotify_track.thumbnail or track.thumbnail
+        track.primary_artist = spotify_track.primary_artist
+        track.album = spotify_track.album
+        track.metadata_platform = "Spotify"
+        track.is_live = False
 
     def _parse_payload(
         self,
@@ -267,15 +591,6 @@ class MusicResolver:
         if track is None:
             raise ResolverError("Không đọc được thông tin bài hát.")
         return Resolution(tracks=[track], title=track.title, requested=1)
-
-    def _first_video(self, payload: dict[str, Any]) -> dict[str, Any] | None:
-        entries = payload.get("entries")
-        if isinstance(entries, list):
-            for entry in entries:
-                if isinstance(entry, dict):
-                    return entry
-            return None
-        return payload
 
     def _track_from_info(
         self,
