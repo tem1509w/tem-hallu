@@ -70,6 +70,11 @@ class GuildQueue:
             return None
         return self._tracks.popleft()
 
+    def peek(self) -> Track | None:
+        """Bài kế tiếp mà không lấy ra khỏi hàng đợi."""
+
+        return self._tracks[0] if self._tracks else None
+
     def remove(self, index: int) -> Track:
         """Remove a 1-based queue position."""
 

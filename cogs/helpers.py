@@ -54,5 +54,26 @@ async def send_layout_view(
     await ctx.send(view=view)
 
 
+async def send_view_embed(
+    ctx: commands.Context,
+    embed: discord.Embed,
+    view: discord.ui.View,
+    *,
+    ephemeral: bool = False,
+) -> discord.Message | discord.WebhookMessage | discord.InteractionMessage:
+    """Gửi embed kèm view, trả về message để view cập nhật lại."""
+
+    if ctx.interaction:
+        if ctx.interaction.response.is_done():
+            return await ctx.interaction.followup.send(
+                embed=embed, view=view, ephemeral=ephemeral
+            )
+        await ctx.interaction.response.send_message(
+            embed=embed, view=view, ephemeral=ephemeral
+        )
+        return await ctx.interaction.original_response()
+    return await ctx.send(embed=embed, view=view)
+
+
 async def send_error(ctx: commands.Context, message: str) -> None:
     await send_embed(ctx, error_embed(message), ephemeral=True)

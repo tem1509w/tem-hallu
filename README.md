@@ -5,8 +5,9 @@ Tem Hallu là bot nhạc cho Discord, viết bằng Python. Bot lấy audio từ
 ## Tính năng
 
 - Tìm kiếm và phát nhạc từ YouTube, YouTube Music, SoundCloud, Bandcamp và các nguồn `yt-dlp` hỗ trợ.
-- Tìm kiếm Spotify song song với YouTube. Bot so độ tương đồng của tên bài và nghệ sĩ; nếu bằng nhau thì ưu tiên Spotify, còn YouTube chỉ được chọn khi khớp hơn. Metadata Spotify chỉ dùng khi tìm được audio YouTube tương ứng.
-- Thêm `**yt` hoặc `**sp` ở cuối truy vấn để chọn nguồn tìm kiếm. Ví dụ: `/play Blueberry **yt`.
+- Search box tương tác: `/search` mở danh sách ứng viên kèm menu đổi nguồn (YouTube, Spotify, SoundCloud); chọn bài là phát ngay.
+- Tìm kiếm Spotify song song với YouTube. Bot so độ tương đồng của tên bài và nghệ sĩ; nếu bằng nhau thì ưu tiên Spotify, còn YouTube chỉ được chọn khi khớp hơn. Metadata Spotify chỉ dùng khi tìm được audio YouTube tương ứng. Bản audio có dấu hiệu khác bản phát hành (instrumental, karaoke, cover, remix, sped up...) bị loại trừ khi chính track Spotify không có các từ khoá đó, và bản có nhãn official audio được ưu tiên khi điểm khớp ngang nhau.
+- Thêm `**yt`, `**sp` hoặc `**sc` ở cuối truy vấn để chọn nguồn tìm kiếm. Ví dụ: `/play Blueberry **yt`.
 - Hàng đợi, playlist, lặp bài hoặc queue, chỉnh âm lượng và tua bài.
 - Mỗi người dùng có thể liên kết Last.fm của riêng mình để nghe now playing và scrobble.
 - Chế độ 24/7 tự kết nối lại vào voice channel đã lưu.
@@ -79,6 +80,7 @@ Slash command toàn cầu đôi khi cần thời gian để xuất hiện. Khi p
 | Lệnh | Chức năng |
 |---|---|
 | `/play <tên hoặc link>` | Tìm và phát bài |
+| `/search <từ khoá>` | Mở search box chọn bài để phát |
 | `/playlist <link>` | Thêm playlist hoặc album |
 | `/queue`, `/nowplaying` | Xem queue và bài đang phát |
 | `/pause`, `/resume`, `/skip`, `/stop` | Điều khiển phát nhạc |
@@ -115,7 +117,38 @@ Mặc định tìm cả hai nguồn. Dùng `**yt` để chỉ tìm YouTube hoặ
 ```text
 /play Blueberry **yt
 /play Blueberry **sp
+/play Blueberry **sc
 ```
+
+### Luồng tìm kiếm
+
+Mỗi truy vấn được tách thành bốn phần: **nguồn** (YouTube/Spotify/SoundCloud/tự động),
+**tên bài**, **nghệ sĩ** (có thể bỏ trống) và **link** nếu có.
+
+| Cách dùng | Nguồn tìm | Kết quả |
+|---|---|---|
+| `tem!p <tên bài>` | tự động: chấm điểm Spotify và YouTube, bên khớp hơn thắng | phát ngay; không ghép được thì mở search box |
+| `tem!p <link>` | theo link | phát ngay |
+| `tem!s <từ khoá>` (alias `/search`, `tem!find`) | tự động (YouTube) | mở search box |
+| `tem!s yt <từ khoá>` | YouTube | mở search box |
+| `tem!s sp <từ khoá>` | catalog Spotify → audio YouTube | mở search box |
+| `tem!s sc <từ khoá>` | SoundCloud | mở search box |
+| `tem!s Nghệ sĩ - Tên bài` | tự động, tách artist/title | mở search box |
+| `tem!pl <link>` | playlist/album | thêm cả danh sách |
+
+Trong search box, menu đầu đổi nguồn (tìm lại ngay), menu sau chọn bài để phát.
+Chỉ người mở lệnh chọn được, menu hết hạn sau 3 phút.
+
+**Ghép track Spotify → YouTube:** bot lấy 12–15 ứng viên bằng *flat search*
+(nhanh gấp khoảng 4 lần so với extract từng video), rồi chấm điểm theo tên bài
+(bỏ các nhãn “Official Video/Lyrics/4K…”), nghệ sĩ (so cả tên channel và phần
+“Artist - ” trong tiêu đề) và **thời lượng** (lệch quá 40 giây hoặc quá 20% bị loại).
+Channel “- Topic” và nhãn official audio được cộng điểm. Nhờ vậy bài trùng tên nhưng
+sai nghệ sĩ hoặc sai bản (cover, live, 1 hour, instrumental) bị loại thay vì phát bừa.
+
+**Chuyển bài không khựng:** ngay khi bài hiện tại bắt đầu phát, bot lấy sẵn stream URL
+của bài kế tiếp; lúc chuyển bài chỉ dùng URL đã có nên gần như không còn khoảng lặng.
+Áp dụng cho cả skip và reconnect 24/7.
 
 ## Chế độ 24/7
 

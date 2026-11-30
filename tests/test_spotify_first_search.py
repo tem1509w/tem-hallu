@@ -72,7 +72,7 @@ class SpotifyFirstSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spotify.queries, ["Song Artist"])
         self.assertEqual(
             resolver._dump_info.await_args.args[0],
-            "ytsearch5:Song Artist",
+            "ytsearch15:Song Artist",
         )
         self.assertIsInstance(result, Resolution)
         self.assertEqual(result.tracks[0].title, "Song")
@@ -113,7 +113,7 @@ class SpotifyFirstSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.tracks[0].source_url)
         self.assertEqual(
             resolver._dump_info.await_args.args[0],
-            "ytsearch5:Correct Song Artist",
+            "ytsearch15:Correct Song Artist",
         )
 
     async def test_lower_ranked_youtube_result_is_not_played_when_spotify_matches_better(self) -> None:
@@ -142,7 +142,7 @@ class SpotifyFirstSearchTests(unittest.IsolatedAsyncioTestCase):
                 "Song Artist", requester_id=5, requester_name="user"
             )
 
-        self.assertEqual(resolver._dump_info.await_count, 2)
+        self.assertEqual(resolver._dump_info.await_count, 3)
 
     async def test_spotify_audio_matches_artist_in_youtube_title(self) -> None:
         spotify = FakeSpotify(
@@ -189,7 +189,7 @@ class SpotifyFirstSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spotify.queries, [])
         self.assertEqual(
             resolver._dump_info.await_args.args[0],
-            "ytsearch5:Song Artist",
+            "ytsearch15:Song Artist",
         )
         self.assertEqual(result.tracks[0].title, "Artist - Song (Official Audio)")
 
@@ -246,7 +246,7 @@ class SpotifyFirstSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spotify.queries, ["Song Artist"])
         self.assertEqual(
             resolver._dump_info.await_args.args[0],
-            "ytsearch5:Artist - Song",
+            "ytsearch12:Artist Song",
         )
         self.assertEqual(result.tracks[0].metadata_platform, "Spotify")
         self.assertEqual(result.tracks[0].title, "Song")
@@ -303,6 +303,104 @@ class SpotifyFirstSearchTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(spotify.queries, [])
         resolver._dump_info.assert_not_awaited()
+
+
+class SpotifyAudioVariantTests(unittest.IsolatedAsyncioTestCase):
+    def _resolver(self, spotify: FakeSpotify) -> MusicResolver:
+        return MusicResolver(
+            SimpleNamespace(ytdlp_timeout_seconds=45),  # type: ignore[arg-type]
+            spotify,  # type: ignore[arg-type]
+        )
+
+    async def test_instrumental_audio_is_not_used_for_original_track(self) -> None:
+        spotify = FakeSpotify(
+            [
+                SpotifyTrack(
+                    title="Song",
+                    artists="Artist",
+                    duration=200,
+                    url="https://open.spotify.com/track/spotify-id",
+                    primary_artist="Artist",
+                )
+            ]
+        )
+        resolver = self._resolver(spotify)
+        resolver._dump_info = AsyncMock(
+            return_value={
+                "entries": [
+                    _youtube_payload(
+                        title="Song (Instrumental)",
+                        artist="Artist",
+                        video_id="instrumental-id",
+                    ),
+                    _youtube_payload(
+                        title="Artist - Song (Official Audio)",
+                        artist="Artist",
+                        video_id="original-id",
+                    ),
+                ]
+            }
+        )
+
+        result = await resolver.resolve(
+            "Song Artist", requester_id=5, requester_name="user"
+        )
+
+        self.assertEqual(result.tracks[0].identifier, "original-id")
+
+    async def test_variant_audio_is_used_when_spotify_track_is_that_variant(self) -> None:
+        spotify = FakeSpotify(
+            [
+                SpotifyTrack(
+                    title="Song (Remix)",
+                    artists="Artist",
+                    duration=200,
+                    url="https://open.spotify.com/track/spotify-id",
+                    primary_artist="Artist",
+                )
+            ]
+        )
+        resolver = self._resolver(spotify)
+        resolver._dump_info = AsyncMock(
+            return_value=_youtube_payload(
+                title="Artist - Song (Remix)", video_id="remix-id"
+            )
+        )
+
+        result = await resolver.resolve(
+            "Song Remix Artist", requester_id=5, requester_name="user"
+        )
+
+        self.assertEqual(result.tracks[0].identifier, "remix-id")
+
+    def test_official_audio_wins_when_scores_are_equal(self) -> None:
+        spotify_track = SpotifyTrack(
+            title="Song",
+            artists="Artist",
+            duration=200,
+            url="https://open.spotify.com/track/spotify-id",
+            primary_artist="Artist",
+        )
+        plain = Track(
+            title="Artist - Song",
+            artist="Artist",
+            url="https://www.youtube.com/watch?v=plain-id",
+            platform="YouTube",
+            duration=200,
+        )
+        official = Track(
+            title="Artist - Song (Official Audio)",
+            artist="Artist",
+            url="https://www.youtube.com/watch?v=official-id",
+            platform="YouTube",
+            duration=200,
+        )
+
+        best = MusicResolver._best_spotify_audio_match(
+            spotify_track, [plain, official]
+        )
+
+        self.assertIs(best, official)
 
 
 class TrackSourceDisplayTests(unittest.TestCase):

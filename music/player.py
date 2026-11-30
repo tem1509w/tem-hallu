@@ -133,6 +133,9 @@ class GuildPlayer:
         self._notify_channel_id: int | None = None
         self._reconnect_task: asyncio.Task[Any] | None = None
         self._background: set[asyncio.Task[Any]] = set()
+        self._prefetched: tuple[str, str] | None = None
+        self._prefetch_task: asyncio.Task[Any] | None = None
+        self._prefetch_for: str | None = None
         self._closed = False
 
     # ------------------------------------------------------------------
@@ -476,6 +479,8 @@ class GuildPlayer:
             if self._session is None:
                 await self._play_next_locked(announce=False)
             started = not had_session and self._session is not None
+            if self._session is not None:
+                self._schedule_prefetch_locked()
             return EnqueueResult(added, rejected, started, self.current)
 
     def _is_audio_running_locked(self) -> bool:
@@ -493,14 +498,7 @@ class GuildPlayer:
         if self._voice is None or not self._voice.is_connected():
             raise VoiceError("Bot chưa kết nối voice channel.")
 
-        try:
-            stream_url = await self.resolver.extract_stream_url(track)
-        except ResolverError:
-            raise
-        except Exception as exc:
-            raise ResolverError(
-                f"Không lấy được luồng phát cho **{track.title}**."
-            ) from exc
+        stream_url = await self._resolve_stream_url_locked(track)
 
         history_id: int | None = None
         try:
@@ -531,6 +529,7 @@ class GuildPlayer:
             raise
 
         self._spawn(self._safe_now_playing(session))
+        self._schedule_prefetch_locked()
         return session
 
     async def _play_next_locked(self, *, announce: bool) -> None:
@@ -575,6 +574,85 @@ class GuildPlayer:
                 if embed is not None:
                     await self._notify(embed)
             return
+
+    def _next_queued_track(self) -> Track | None:
+        if self._queue_repeat_tracks:
+            return self._queue_repeat_tracks[0]
+        return self.queue.peek()
+
+    def _cancel_prefetch_locked(self) -> None:
+        self._prefetched = None
+        self._prefetch_for = None
+        task = self._prefetch_task
+        self._prefetch_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_prefetch_locked(self) -> None:
+        """Lấy sẵn luồng của bài kế tiếp để chuyển bài không bị khựng."""
+
+        if self._closed:
+            return
+        track = self._next_queued_track()
+        if track is None:
+            return
+        if self._prefetched is not None and self._prefetched[0] == track.url:
+            return
+        if (
+            self._prefetch_for == track.url
+            and self._prefetch_task is not None
+            and not self._prefetch_task.done()
+        ):
+            return
+        self._cancel_prefetch_locked()
+        self._prefetch_for = track.url
+        self._prefetch_task = self._spawn(self._prefetch_stream(track))
+
+    async def _prefetch_stream(self, track: Track) -> None:
+        try:
+            stream_url = await self.resolver.extract_stream_url(track)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Prefetch thất bại cho '%s': %s", track.title, exc)
+            return
+        finally:
+            if self._prefetch_task is asyncio.current_task():
+                self._prefetch_task = None
+                self._prefetch_for = None
+        if self._closed:
+            return
+        self._prefetched = (track.url, stream_url)
+        logger.debug("Đã lấy sẵn luồng phát cho '%s'", track.title)
+
+    async def _resolve_stream_url_locked(self, track: Track) -> str:
+        cached = self._prefetched
+        if cached is not None and cached[0] == track.url:
+            self._prefetched = None
+            return cached[1]
+
+        task = self._prefetch_task
+        if (
+            self._prefetch_for == track.url
+            and task is not None
+            and not task.done()
+        ):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(task), timeout=8)
+            cached = self._prefetched
+            if cached is not None and cached[0] == track.url:
+                self._prefetched = None
+                return cached[1]
+
+        self._cancel_prefetch_locked()
+        try:
+            return await self.resolver.extract_stream_url(track)
+        except ResolverError:
+            raise
+        except Exception as exc:
+            raise ResolverError(
+                f"Không lấy được luồng phát cho **{track.title}**."
+            ) from exc
 
     async def _on_audio_finished(
         self, token: int, error: Exception | None
@@ -715,6 +793,7 @@ class GuildPlayer:
             self._session = None
             self._paused = False
             removed = self.queue.clear()
+            self._cancel_prefetch_locked()
             return removed
 
     async def pause(self) -> None:
@@ -882,6 +961,7 @@ class GuildPlayer:
     async def clear_queue(self) -> int:
         async with self._lock:
             removed = self.queue.clear()
+            self._cancel_prefetch_locked()
             if (
                 self.loop_mode is LoopMode.QUEUE
                 and self._queue_cycles_remaining is not None
@@ -1205,6 +1285,7 @@ class GuildPlayer:
             self._session = None
             self._paused = False
             self.queue.clear()
+            self._cancel_prefetch_locked()
 
             if vc is not None:
                 with contextlib.suppress(Exception):
@@ -1215,6 +1296,7 @@ class GuildPlayer:
         if self._closed:
             return
         self._closed = True
+        self._cancel_prefetch_locked()
         task = self._reconnect_task
         self._reconnect_task = None
         if task is not None and not task.done():

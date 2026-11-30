@@ -6,18 +6,27 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from music.embeds import base_embed, queue_embed, success_embed
-from music.errors import UserError
+from music.errors import ResolverError, UserError
 from music.models import Resolution, Track
 from music.queue import LoopMode
+from music.resolver import SearchRequest, parse_search_request
 from music.spotify import SpotifyCatalogueTrack
 from music.utils import format_duration, format_number, parse_timestamp, truncate
-from .helpers import defer_interaction, require_guild, send_embed, send_layout_view
+from .helpers import (
+    defer_interaction,
+    require_guild,
+    send_embed,
+    send_layout_view,
+    send_view_embed,
+)
+from .search_view import TrackSearchView, search_results_embed
 
 if TYPE_CHECKING:
     from bot import MusicBot
@@ -56,9 +65,11 @@ class MusicCog(commands.Cog, name="Music"):
         guild = require_guild(ctx)
         return await self.service.get_player(guild)
 
-    async def _get_voice_player(self, ctx: commands.Context):
-        require_guild(ctx)
-        member = ctx.author
+    async def _voice_player_for(
+        self, guild: discord.Guild | None, member: discord.Member
+    ):
+        if guild is None:
+            raise UserError("Lệnh này chỉ dùng được trong server.")
         state = getattr(member, "voice", None)
         if state is None or state.channel is None:
             raise UserError("Bạn cần tham gia một voice channel trước.")
@@ -66,8 +77,11 @@ class MusicCog(commands.Cog, name="Music"):
         if not isinstance(channel, discord.VoiceChannel):
             raise UserError("Bot chỉ hỗ trợ voice channel thường.")
         self._check_voice_permissions(channel)
-        player = await self._get_player(ctx)
+        player = await self.service.get_player(guild)
         return player, channel
+
+    async def _get_voice_player(self, ctx: commands.Context):
+        return await self._voice_player_for(ctx.guild, ctx.author)
 
     async def _control_player(self, ctx: commands.Context):
         player, channel = await self._get_voice_player(ctx)
@@ -111,6 +125,90 @@ class MusicCog(commands.Cog, name="Music"):
         if player.current is None:
             raise UserError("Hiện không có bài hát nào đang phát.")
         return player.current
+
+    async def _search_fallback(
+        self, ctx: commands.Context, query: str
+    ) -> tuple[SearchRequest, list[Track]] | None:
+        """Khi play không ghép được, mở search box thay vì báo lỗi."""
+
+        if urlparse(query).scheme.casefold() in {"http", "https"}:
+            return None
+        request = parse_search_request(query)
+        try:
+            async with self._with_progress(ctx):
+                results = await self.service.resolver.search(
+                    request,
+                    requester_id=ctx.author.id,
+                    requester_name=ctx.author.display_name,
+                    limit=10,
+                )
+        except ResolverError:
+            return None
+        if not results:
+            return None
+        return request, results
+
+    async def _send_search_results(
+        self,
+        ctx: commands.Context,
+        request: SearchRequest,
+        results: list[Track],
+        *,
+        note: str | None = None,
+    ) -> None:
+        async def on_platform(
+            interaction: discord.Interaction, platform: str
+        ) -> list[Track]:
+            next_request = parse_search_request(
+                request.text, platform=platform
+            )
+            return await self.service.resolver.search(
+                next_request,
+                requester_id=interaction.user.id,
+                requester_name=interaction.user.display_name,
+                limit=10,
+            )
+
+        view = TrackSearchView(
+            results=results,
+            author_id=ctx.author.id,
+            platform=request.platform,
+            query=request.text,
+            color=self.config.embed_color,
+            on_pick=self._play_search_pick,
+            on_platform=on_platform,
+        )
+        embed = search_results_embed(
+            query=request.text,
+            platform=request.platform,
+            results=results,
+            color=self.config.embed_color,
+            note=note,
+        )
+        view.message = await send_view_embed(ctx, embed, view)
+
+    async def _play_search_pick(
+        self, interaction: discord.Interaction, track: Track
+    ) -> discord.Embed:
+        player, channel = await self._voice_player_for(
+            interaction.guild, interaction.user
+        )
+        self._check_247_conflict(player, channel)
+        result = await player.enqueue(
+            [track], channel, interaction.channel_id or 0
+        )
+        if result.started:
+            embed = player.build_now_playing_embed()
+            if embed is not None:
+                return embed
+        embed = base_embed(
+            title="📥 Đã thêm vào hàng đợi",
+            description=f"**{truncate(track.title, 150)}**\n{track.artist_text}",
+            color=self.config.embed_color,
+        )
+        embed.add_field(name="Nguồn phát", value=track.platform, inline=True)
+        embed.add_field(name="Thời lượng", value=track.duration_text, inline=True)
+        return embed
 
     async def _spotify_track_metadata(
         self, track: Track
@@ -214,7 +312,23 @@ class MusicCog(commands.Cog, name="Music"):
         player, channel = await self._get_voice_player(ctx)
         self._check_247_conflict(player, channel)
 
-        resolution = await self._resolve(ctx, query, playlist=False)
+        try:
+            resolution = await self._resolve(ctx, query, playlist=False)
+        except ResolverError:
+            fallback = await self._search_fallback(ctx, query)
+            if fallback is None:
+                raise
+            request, fallback_results = fallback
+            await self._send_search_results(
+                ctx,
+                request,
+                fallback_results,
+                note=(
+                    "Không tự ghép được nguồn phát nên đây là kết quả tìm kiếm "
+                    "để bạn chọn."
+                ),
+            )
+            return
         if not resolution.tracks:
             raise UserError("Không tìm thấy bài hát phù hợp.")
 
@@ -266,6 +380,31 @@ class MusicCog(commands.Cog, name="Music"):
                 inline=False,
             )
         await send_embed(ctx, embed)
+
+    @commands.hybrid_command(
+        name="search",
+        aliases=["find", "s"],
+        description="Tìm bài trên YouTube/Spotify/SoundCloud rồi chọn để phát.",
+    )
+    @app_commands.describe(
+        query=(
+            "Từ khoá; dạng 'Nghệ sĩ - Tên bài'; "
+            "thêm đầu dòng yt/sp/sc để chọn nền tảng"
+        )
+    )
+    async def search(self, ctx: commands.Context, *, query: str) -> None:
+        require_guild(ctx)
+        request = parse_search_request(query)
+        async with self._with_progress(ctx):
+            results = await self.service.resolver.search(
+                request,
+                requester_id=ctx.author.id,
+                requester_name=ctx.author.display_name,
+                limit=10,
+            )
+        if not results:
+            raise UserError("Không tìm thấy kết quả nào.")
+        await self._send_search_results(ctx, request, results)
 
     @commands.hybrid_command(
         name="playlist",
@@ -823,8 +962,11 @@ class MusicCog(commands.Cog, name="Music"):
             value=(
                 f"`{prefix}play <tên hoặc link>` (alias `{prefix}p`) — phát bài; "
                 "mặc định ưu tiên kết quả khớp nhất giữa Spotify/YouTube; thêm "
-                "`**yt` hoặc `**sp` cuối tên để ép nguồn tìm. Spotify cung cấp "
-                "metadata, audio ghép từ YouTube.\n"
+                "`**yt`, `**sp` hoặc `**sc` cuối tên để ép nguồn tìm. Spotify "
+                "cung cấp metadata, audio ghép từ YouTube.\n"
+                f"`{prefix}search <từ khoá>` (alias `{prefix}s`) — mở search box: "
+                "chọn nguồn YouTube/Spotify/SoundCloud và chọn bài để phát. "
+                "Dạng `Nghệ sĩ - Tên bài`; thêm `yt`/`sp`/`sc` ở đầu để chọn nguồn.\n"
                 f"`{prefix}playlist <link>` (alias `{prefix}pl`) — thêm playlist/"
                 "album; link artist Spotify thêm các bài phổ biến."
             ),
