@@ -33,6 +33,9 @@ _DURATION_WEIGHT = 0.18
 _MIN_TITLE_MATCH = 0.55
 _MIN_ARTIST_MATCH = 0.45
 _MIN_AUDIO_SCORE = 0.60
+# Nghệ sĩ chỉ xuất hiện trong tiêu đề (không phải tên channel) là bằng chứng yếu:
+# video live/reup/vietsub hay nhắc tên nghệ sĩ nhưng không phải bản phát hành.
+_TITLE_ARTIST_CAP = 0.5
 _TOPIC_CHANNEL_BONUS = 0.04
 _SPOTIFY_SEARCH_LIMIT = 12
 
@@ -50,6 +53,11 @@ _VARIANT_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(r"\b(?:extended|1 ?hour|loop(?:ed)?)\b", re.IGNORECASE),
+    # Bản live/sân khấu chỉ dùng khi chính track Spotify cũng là bản live.
+    re.compile(
+        r"\b(?:gala|live at|live from|in concert|concert|festival|s\u00e2n kh\u1ea5u)\b",
+        re.IGNORECASE,
+    ),
 )
 _OFFICIAL_AUDIO_RE = re.compile(
     r"\b(?:official (?:audio|music video|video|lyric video)|audio oficial)\b",
@@ -119,6 +127,8 @@ def _strip_title_noise(value: str) -> str:
 
     def replace(match: re.Match[str]) -> str:
         tokens = _normalize_text(match.group(1)).split()
+        if tokens and tokens[0] in {"feat", "ft", "featuring"}:
+            return ""
         if tokens and all(
             token in _TITLE_NOISE_WORDS or token.isdigit() for token in tokens
         ):
@@ -629,12 +639,27 @@ class MusicResolver:
     def _spotify_artist_score(
         cls, spotify_track: SpotifyTrack, youtube_track: Track
     ) -> float:
-        candidates = [youtube_track.artist or "", youtube_track.title or ""]
-        best = 0.0
-        for name in cls._spotify_artist_names(spotify_track):
-            for candidate in candidates:
-                best = max(best, cls._artist_match_score(name, candidate))
-        return best
+        """Điểm nghệ sĩ, ưu tiên tên channel hơn việc nhắc tên trong tiêu đề.
+
+        Channel là bằng chứng trực tiếp; tiêu đề chỉ là gián tiếp nên bị giới hạn
+        ở ``_TITLE_ARTIST_CAP`` để video live/reup/vietsub không vượt bản chính.
+        """
+
+        channel = (youtube_track.artist or "").strip()
+        title = youtube_track.title or ""
+        names = cls._spotify_artist_names(spotify_track)
+        title_best = max(
+            (cls._artist_match_score(name, title) for name in names),
+            default=0.0,
+        )
+        channel_best = max(
+            (cls._artist_match_score(name, channel) for name in names),
+            default=0.0,
+        )
+        if channel_best >= _MIN_ARTIST_MATCH:
+            return channel_best
+        # Kênh không khớp (hoặc không rõ) thì tiêu đề chỉ là bằng chứng yếu.
+        return max(channel_best, min(title_best, _TITLE_ARTIST_CAP))
 
     @classmethod
     def _spotify_audio_match_score(
@@ -824,7 +849,7 @@ class MusicResolver:
         requester_name: str,
         truncated: bool = False,
     ) -> Resolution:
-        semaphore = asyncio.Semaphore(5)
+        semaphore = asyncio.Semaphore(3)
 
         async def match_one(spotify_track: SpotifyTrack) -> Track | None:
             async with semaphore:
@@ -883,9 +908,14 @@ class MusicResolver:
             or spotify_track.artists.split(",", maxsplit=1)[0].strip()
         )
         queries = [f"{primary} {spotify_track.title}".strip()]
-        alternate = f"{spotify_track.title} {primary}".strip()
-        if alternate.casefold() != queries[0].casefold():
-            queries.append(alternate)
+        for alternate in (
+            f"{spotify_track.title} {primary}".strip(),
+            f"{primary} {spotify_track.title} audio".strip(),
+        ):
+            if alternate.casefold() not in {
+                query.casefold() for query in queries
+            }:
+                queries.append(alternate)
 
         seen: set[str] = set()
         for query in queries:

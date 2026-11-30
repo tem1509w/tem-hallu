@@ -142,7 +142,7 @@ class SpotifyFirstSearchTests(unittest.IsolatedAsyncioTestCase):
                 "Song Artist", requester_id=5, requester_name="user"
             )
 
-        self.assertEqual(resolver._dump_info.await_count, 3)
+        self.assertEqual(resolver._dump_info.await_count, 4)
 
     async def test_spotify_audio_matches_artist_in_youtube_title(self) -> None:
         spotify = FakeSpotify(
