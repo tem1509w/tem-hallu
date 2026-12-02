@@ -28,6 +28,8 @@ from .storage import Database
 
 logger = logging.getLogger(__name__)
 
+_VOICE_HEALTH_CHECK_INTERVAL_SECONDS = 30
+
 
 def scrobble_threshold(
     duration: int | None, *, is_live: bool = False
@@ -132,6 +134,7 @@ class GuildPlayer:
         self._audio_token = 0
         self._notify_channel_id: int | None = None
         self._reconnect_task: asyncio.Task[Any] | None = None
+        self._reconnect_wakeup = asyncio.Event()
         self._background: set[asyncio.Task[Any]] = set()
         self._prefetched: tuple[str, str] | None = None
         self._prefetch_task: asyncio.Task[Any] | None = None
@@ -1153,20 +1156,34 @@ class GuildPlayer:
     def _schedule_reconnect(self) -> None:
         if self._closed or not self.auto_247:
             return
+        self._reconnect_wakeup.set()
         if self._reconnect_task is not None and not self._reconnect_task.done():
             return
         self._reconnect_task = self._spawn(self._reconnect_loop())
+
+    async def _wait_to_reconnect(self, timeout: int) -> None:
+        try:
+            await asyncio.wait_for(self._reconnect_wakeup.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
 
     async def _reconnect_loop(self) -> None:
         delay = 2
         max_delay = self.config.reconnect_max_delay_seconds
         try:
             while not self._closed and self.auto_247:
+                self._reconnect_wakeup.clear()
                 if self._voice is not None and self._voice.is_connected():
-                    return
+                    delay = 2
+                    await self._wait_to_reconnect(
+                        _VOICE_HEALTH_CHECK_INTERVAL_SECONDS
+                    )
+                    continue
                 if self.desired_channel_id is None:
                     logger.warning("24/7 bật nhưng chưa có voice channel.")
-                    return
+                    await self._wait_to_reconnect(delay)
+                    delay = min(max_delay, max(10, delay * 2))
+                    continue
                 channel = self.guild.get_channel(self.desired_channel_id)
                 if not isinstance(channel, discord.VoiceChannel):
                     logger.warning(
@@ -1174,7 +1191,7 @@ class GuildPlayer:
                         self.desired_channel_id,
                         self.guild.id,
                     )
-                    await asyncio.sleep(delay)
+                    await self._wait_to_reconnect(delay)
                     delay = min(max_delay, max(10, delay * 2))
                     continue
                 try:
@@ -1211,7 +1228,7 @@ class GuildPlayer:
                         channel.name,
                         self.guild.id,
                     )
-                    return
+                    delay = 2
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -1221,7 +1238,7 @@ class GuildPlayer:
                         exc,
                         delay,
                     )
-                    await asyncio.sleep(delay)
+                    await self._wait_to_reconnect(delay)
                     delay = min(max_delay, delay * 2)
         finally:
             if self._reconnect_task is asyncio.current_task():

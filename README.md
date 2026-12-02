@@ -152,7 +152,7 @@ của bài kế tiếp; lúc chuyển bài chỉ dùng URL đã có nên gần n
 
 ## Chế độ 24/7
 
-`/247 on` lưu voice channel vào SQLite để bot có thể kết nối lại sau khi mất kết nối hoặc khởi động lại. Bài đang phát và queue không được khôi phục sau restart. `/247 off` tắt tự kết nối lại; `/leave` rời voice channel.
+`/247 on` lưu voice channel vào SQLite để bot có thể kết nối lại sau khi mất kết nối hoặc khởi động lại. Bot cũng kiểm tra trạng thái voice định kỳ để tự phục hồi nếu lỡ sự kiện disconnect. Bài đang phát và queue không được khôi phục sau restart. `/247 off` tắt tự kết nối lại; `/leave` rời voice channel.
 
 ## Cấu hình
 
